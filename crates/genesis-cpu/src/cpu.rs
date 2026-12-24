@@ -7,12 +7,14 @@
 //! The CPU will take the exception at the start of the next `step()`.
 
 use genesis_core::{bus::Bus, error::{GenesisError, Result}};
+use serde::{Deserialize, Serialize};
 use crate::{
     addressing::Size,
     instructions::{*, FaultType},
     registers::Registers,
 };
 
+#[derive(Serialize, Deserialize)]
 pub struct Cpu {
     pub regs:           Registers,
     pub cycles:         u64,

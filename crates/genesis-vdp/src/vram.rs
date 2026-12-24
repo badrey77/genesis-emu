@@ -1,7 +1,10 @@
 //! VDP memory: VRAM (64 KB), CRAM (128 B / 64 colours), VSRAM (80 B / 40 words)
 
+use serde::{Deserialize, Serialize};
+
 /// 64 KB Video RAM
-pub struct Vram(pub Box<[u8; 0x10000]>);
+#[derive(Serialize, Deserialize)]
+pub struct Vram(#[serde(with = "genesis_core::state::bytes")] pub Box<[u8; 0x10000]>);
 
 impl Default for Vram {
     fn default() -> Self { Vram(Box::new([0u8; 0x10000])) }
@@ -34,8 +37,8 @@ impl Vram {
 }
 
 /// Colour RAM — 64 entries of 16-bit Genesis colour (0000 BBB0 GGG0 RRR0)
-#[derive(Debug, Clone)]
-pub struct Cram(pub [u16; 64]);
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cram(#[serde(with = "genesis_core::state::array")] pub [u16; 64]);
 
 impl Default for Cram {
     fn default() -> Self {
@@ -84,7 +87,8 @@ impl Cram {
 }
 
 /// Vertical Scroll RAM — 40 × 16-bit words (one per 2-cell column pair)
-pub struct Vsram(pub [u16; 40]);
+#[derive(Serialize, Deserialize)]
+pub struct Vsram(#[serde(with = "genesis_core::state::array")] pub [u16; 40]);
 
 impl Default for Vsram {
     fn default() -> Self { Vsram([0u16; 40]) }

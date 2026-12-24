@@ -1,7 +1,7 @@
 use crate::error::{GenesisError, Result};
 
 /// Sega Genesis ROM header (starts at 0x100 in the ROM image)
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RomHeader {
     pub system_name:   String,   // "SEGA MEGA DRIVE" or "SEGA GENESIS"
     pub copyright:     String,
@@ -21,9 +21,12 @@ pub struct RomHeader {
 }
 
 /// A loaded ROM cartridge.
+#[derive(Default)]
 pub struct Rom {
     pub data:   Vec<u8>,
     pub header: RomHeader,
+    /// Hash of `data`; ties save states to their ROM.
+    pub hash:   u64,
 }
 
 impl Rom {
@@ -35,7 +38,8 @@ impl Rom {
         }
 
         let header = Self::parse_header(&data)?;
-        Ok(Rom { data, header })
+        let hash = crate::state::hash64(&data);
+        Ok(Rom { data, header, hash })
     }
 
     /// SMD-format ROMs have a 512-byte header + interleaved bytes.

@@ -1,9 +1,10 @@
 use bitflags::bitflags;
+use serde::{Deserialize, Serialize};
 
 bitflags! {
     /// M68000 Status Register (SR)
     /// Upper byte = supervisor/interrupt mask, lower byte = CCR
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct StatusRegister: u16 {
         /// Carry
         const C = 0x0001;
@@ -40,7 +41,7 @@ impl StatusRegister {
 }
 
 /// Full M68000 register file
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Registers {
     /// Data registers D0–D7
     pub d: [u32; 8],

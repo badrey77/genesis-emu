@@ -18,6 +18,7 @@ pub use ym2612::Ym2612;
 
 use std::sync::Arc;
 use iz80::{Cpu, Machine};
+use serde::{Deserialize, Serialize};
 
 /// Z80 clock of an NTSC console (master clock / 15), the default.
 const NTSC_Z80_CLOCK: u32 = 3_579_545;
@@ -25,8 +26,10 @@ const NTSC_Z80_CLOCK: u32 = 3_579_545;
 // ── Z80 bus ───────────────────────────────────────────────────────────────────
 
 /// The Z80's view of its address space.
+#[derive(Serialize, Deserialize)]
 pub struct Z80Bus {
     /// 8 KB of Z80-local RAM (addresses 0x0000–0x1FFF, mirrored to 0x3FFF)
+    #[serde(with = "genesis_core::state::bytes")]
     pub ram: Box<[u8; 0x2000]>,
 
     /// 9-bit bank register: selects a 32 KB window into the 68K address space
@@ -34,6 +37,7 @@ pub struct Z80Bus {
     bank_addr: u16,
 
     /// Cartridge ROM, read through the bank window.
+    #[serde(skip)]
     pub cart: Arc<[u8]>,
 
     /// YM2612 timers; live here so status reads see them cycle by cycle.
@@ -141,7 +145,25 @@ impl Machine for Z80Bus {
 
 // ── Z80 CPU wrapper ───────────────────────────────────────────────────────────
 
+/// Save-state form of the Z80 core, using iz80's own complete serialization.
+mod z80_core {
+    use serde::{de::Error, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(cpu: &iz80::Cpu, s: S) -> Result<S::Ok, S::Error> {
+        genesis_core::state::bytes::serialize(&cpu.serialize(), s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<iz80::Cpu, D::Error> {
+        let data: Vec<u8> = genesis_core::state::bytes::deserialize(d)?;
+        let mut cpu = iz80::Cpu::new();
+        cpu.deserialize(&data).map_err(D::Error::custom)?;
+        Ok(cpu)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Z80 {
+    #[serde(with = "z80_core")]
     pub cpu: Cpu,
     pub bus: Z80Bus,
     /// Level of the /INT line (the VDP holds it for one scanline per VBlank).
@@ -189,6 +211,7 @@ impl Default for Z80 {
 // ── Top-level APU ─────────────────────────────────────────────────────────────
 
 /// Owns the Z80, PSG, and YM2612.
+#[derive(Serialize, Deserialize)]
 pub struct Apu {
     pub z80:    Z80,
     pub psg:    Psg,
@@ -197,6 +220,7 @@ pub struct Apu {
     pub bus_req:  bool,
     /// True while the 68K is holding the Z80 in reset.
     pub in_reset: bool,
+    #[serde(skip)]
     sample_rate: u32,
     /// Z80 clock in Hz; differs between NTSC and PAL consoles.
     z80_clock: u32,
@@ -205,6 +229,7 @@ pub struct Apu {
     /// Progress towards the next output sample, in units of 1/sample_rate cycles.
     sample_clock: u32,
     /// Interleaved stereo output not yet collected by `take_audio`.
+    #[serde(skip)]
     audio: Vec<i16>,
 }
 
@@ -224,6 +249,13 @@ impl Apu {
         };
         apu.z80.reset();
         apu
+    }
+
+    /// Take over what save states leave out from the APU being replaced.
+    /// Uncollected output is dropped.
+    pub fn keep_host_state(&mut self, old: &mut Apu) {
+        self.sample_rate = old.sample_rate;
+        self.z80.bus.cart = old.z80.bus.cart.clone();
     }
 
     /// Set the output sample rate in Hz.
@@ -261,7 +293,9 @@ impl Apu {
             self.sample_clock -= self.z80_clock;
             self.drain_psg_writes();
             self.drain_ym_writes();
-            let rate = self.sample_rate as f64;
+            // The chips assume NTSC clocks. Running them slower is the same as
+            // sampling them proportionally faster.
+            let rate = self.sample_rate as f64 * NTSC_Z80_CLOCK as f64 / self.z80_clock as f64;
             // PSG is halved for headroom.
             let psg = self.psg.next_sample(rate) / 2;
             let [l, r] = self.ym.next_sample(rate);
@@ -476,5 +510,19 @@ mod tests {
             let frames = apu.take_audio().len() / 2;
             assert!((47_985..=48_000).contains(&frames), "{frames}");
         }
+    }
+
+    #[test]
+    fn pal_clock_lowers_pitch() {
+        let edges = |clock: u32| {
+            let mut apu = Apu::new();
+            apu.set_z80_clock(clock);
+            for byte in [0x80, 0x04, 0x90] { apu.psg.write(byte); } // period 64, full volume
+            for _ in 0..10 { apu.run(clock / 10); }
+            let left: Vec<i16> = apu.take_audio().into_iter().step_by(2).collect();
+            left.windows(2).filter(|w| w[0] == 0 && w[1] > 0).count() as f64
+        };
+        let ratio = edges(3_546_895) / edges(NTSC_Z80_CLOCK);
+        assert!((ratio - 0.99088).abs() < 0.001, "{ratio}");
     }
 }

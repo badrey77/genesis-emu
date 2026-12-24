@@ -6,4 +6,5 @@ edition = "2021"
 [dependencies]
 genesis-core = { path = "../genesis-core" }
 thiserror = { workspace = true }
+serde = { workspace = true }
 iz80 = "0.5.1"
