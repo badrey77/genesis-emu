@@ -1,60 +1,49 @@
-/// Format an effective address for display
-pub fn ea_str(mode: u8, reg: u8, ext: &[u8], pc: u32) -> (String, usize) {
-    let mut consumed = 0usize;
-    let word = |b: &[u8], off: usize| -> u16 {
-        if b.len() >= off + 2 {
-            u16::from_be_bytes([b[off], b[off+1]])
-        } else { 0 }
-    };
-    let s = match mode {
-        0b000 => format!("D{reg}"),
-        0b001 => format!("A{reg}"),
-        0b010 => format!("(A{reg})"),
-        0b011 => format!("(A{reg})+"),
-        0b100 => format!("-(A{reg})"),
-        0b101 => {
-            let disp = word(ext, 0) as i16;
-            consumed = 2;
-            format!("({disp}, A{reg})")
-        }
-        0b110 => {
-            let w = word(ext, 0);
-            consumed = 2;
-            let dreg = (w >> 12) & 7;
-            let disp = (w & 0xFF) as i8;
-            if w & 0x8000 != 0 {
-                format!("({disp}, A{reg}, A{dreg}.l)")
+//! Text helpers shared by the decoder.
+
+/// Signed value as Motorola hex: `$10`, `-$10`.
+pub fn signed_hex(v: i32) -> String {
+    if v < 0 { format!("-${:X}", v.unsigned_abs()) } else { format!("${v:X}") }
+}
+
+/// Address as shown in listings: the 68000 has a 24-bit address bus.
+pub fn addr_hex(addr: u32) -> String {
+    format!("${:06X}", addr & 0x00FF_FFFF)
+}
+
+/// Condition code name for the 4-bit `cc` field.
+pub fn cc_name(cc: u16) -> &'static str {
+    const NAMES: [&str; 16] = [
+        "T", "F", "HI", "LS", "CC", "CS", "NE", "EQ",
+        "VC", "VS", "PL", "MI", "GE", "LT", "GT", "LE",
+    ];
+    NAMES[(cc & 15) as usize]
+}
+
+/// MOVEM register list such as `D0-D2/A6`. Bit 0 of `mask` is D0 and bit 15
+/// is A7; the caller must reverse the mask used by the `-(An)` form.
+pub fn reg_list(mask: u16) -> String {
+    if mask == 0 {
+        return "#$0000".into();
+    }
+    let mut parts = Vec::new();
+    for (bank, bits) in [('D', mask & 0xFF), ('A', mask >> 8)] {
+        let mut r = 0;
+        while r < 8 {
+            if bits & (1 << r) == 0 {
+                r += 1;
+                continue;
+            }
+            let first = r;
+            while r < 7 && bits & (1 << (r + 1)) != 0 {
+                r += 1;
+            }
+            parts.push(if first == r {
+                format!("{bank}{r}")
             } else {
-                format!("({disp}, A{reg}, D{dreg}.w)")
-            }
+                format!("{bank}{first}-{bank}{r}")
+            });
+            r += 1;
         }
-        0b111 => match reg {
-            0b000 => {
-                let addr = word(ext, 0) as i16 as i32;
-                consumed = 2;
-                format!("(${addr:04X}).w")
-            }
-            0b001 => {
-                let hi = word(ext, 0) as u32;
-                let lo = word(ext, 2) as u32;
-                consumed = 4;
-                format!("(${:08X}).l", (hi << 16) | lo)
-            }
-            0b010 => {
-                let disp = word(ext, 0) as i16;
-                consumed = 2;
-                let target = (pc as i64 + disp as i64) as u32;
-                format!("(${target:06X}, PC)")
-            }
-            0b100 => {
-                // Immediate — caller handles this specially
-                consumed = 2;
-                let imm = word(ext, 0);
-                format!("#${imm:04X}")
-            }
-            _ => format!("?ea({mode},{reg})"),
-        },
-        _ => format!("?ea({mode},{reg})"),
-    };
-    (s, consumed)
+    }
+    parts.join("/")
 }
