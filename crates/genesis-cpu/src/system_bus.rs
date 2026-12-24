@@ -11,22 +11,6 @@ use genesis_vdp::render::Vdp;
 use genesis_vdp::dma::{DmaTarget, dma_transfer};
 use genesis_apu::Apu;
 
-#[cfg(debug_assertions)]
-pub mod trace {
-    use std::sync::atomic::{AtomicU32, AtomicU64};
-    pub static FRAME: AtomicU64 = AtomicU64::new(0);
-    pub static LAST_PC: AtomicU32 = AtomicU32::new(0);
-    pub static DECOMP_HITS: AtomicU64 = AtomicU64::new(0);
-    pub static DATAW_COUNT: AtomicU64 = AtomicU64::new(0);
-    pub static PC_SET: std::sync::Mutex<Option<std::collections::BTreeSet<u32>>> = std::sync::Mutex::new(None);
-    pub static ENTRY_HITS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-    pub static LOOP_HITS: std::sync::Mutex<Vec<(u64, u32, u32)>> = std::sync::Mutex::new(Vec::new());
-    pub static SEQ_TRACE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-    pub static RING: std::sync::Mutex<std::collections::VecDeque<u32>> = std::sync::Mutex::new(std::collections::VecDeque::new());
-    pub static RING_DUMP: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-    pub static LAST_D4: AtomicU32 = AtomicU32::new(0xDEAD_0000);
-}
-
 // ── 3/6-button joypad ─────────────────────────────────────────────────────────
 
 // ~1.6 ms at 3.58 MHz Z80; after this many idle Z80 cycles the 6-button TH
@@ -331,11 +315,6 @@ impl Bus for SystemBus {
     }
 
     fn write_byte(&mut self, addr: u32, val: u8) -> Result<()> {
-
-        if addr & 0xFFFF == 0xF62A {
-            eprintln!("[WATCH] write.b (masked addr=${addr:06X}) $..F62A = ${val:02X}");
-        }
-
         match region::decode(addr) {
             Region::Rom => {
                 if self.sram_present && addr >= self.sram_start && addr <= self.sram_end {
@@ -345,15 +324,6 @@ impl Bus for SystemBus {
                 Ok(()) // ROM writes outside SRAM range are ignored
             }
             Region::Ram  => {
-                #[cfg(debug_assertions)]
-                {
-                    use std::sync::atomic::Ordering;
-                    let f = trace::FRAME.load(Ordering::Relaxed);
-                    if (498..=502).contains(&f) && matches!(addr & 0xFFFFFF, 0xFFF62A..=0xFFF62B) {
-                        let pc = trace::LAST_PC.load(Ordering::Relaxed);
-                        eprintln!("[WTRACE2] f={f} pc=${pc:06X} write.b ${addr:06X}=${val:02X}");
-                    }
-                }
                 self.ram[Self::ram_offset(addr)] = val; Ok(())
             }
             Region::Z80Bus => {
@@ -455,11 +425,6 @@ impl Bus for SystemBus {
     }
 
     fn write_word(&mut self, addr: u32, val: u16) -> Result<()> {
-
-        if addr & 0xFFFF == 0xF62A || addr & 0xFFFF == 0xF628 {
-            eprintln!("[WATCH] write.w (masked addr=${addr:06X}) = ${val:04X}");
-        }
-
         if addr & 1 != 0 {
             return Err(GenesisError::Bus(
                 format!("alignment: odd word write at {addr:#010X}")
@@ -470,18 +435,6 @@ impl Bus for SystemBus {
                 let port = addr & 0x1F;
                 match port {
                     0x00 | 0x02 => {
-                        #[cfg(debug_assertions)]
-                        {
-                            use std::sync::atomic::Ordering;
-                            let f = trace::FRAME.load(Ordering::Relaxed);
-                            if (60..=62).contains(&f) {
-                                let pc = trace::LAST_PC.load(Ordering::Relaxed);
-                                let n = trace::DATAW_COUNT.fetch_add(1, Ordering::Relaxed);
-                                if n < 40 {
-                                    eprintln!("[DATAW] f={f} pc=${pc:06X} val=${val:04X}");
-                                }
-                            }
-                        }
                         self.vdp.write_data(val);
                         // DMA fill triggered by data write: execute immediately
                         // (handled inside write_data already)

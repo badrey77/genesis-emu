@@ -35,7 +35,6 @@ impl Cpu {
     }
 
     /// Assert an interrupt at `level` (1–7). Level 7 is non-maskable.
-    /// Assert an interrupt at `level` (1–7). Level 7 is non-maskable.
     /// Keep the highest pending interrupt; do not let lower IRQs overwrite higher ones.
     pub fn interrupt(&mut self, level: u8) {
         if !(1..=7).contains(&level) {
@@ -61,65 +60,12 @@ impl Cpu {
             if level == 7 || level > mask {
                 self.pending_irq = None;
 
-                #[cfg(debug_assertions)]
-                if level == 6 {
-                    eprintln!(
-                        "[IRQ TAKE L6] PC=${:06X} SR=${:04X} mask={}",
-                        self.regs.pc,
-                        self.regs.sr.bits(),
-                        mask
-                    );
-                }
-
                 return self.take_interrupt(level, bus);
             }
         }
 
         if self.halted {
             return Ok(4);
-        }
-
-        #[cfg(debug_assertions)]
-        crate::system_bus::trace::LAST_PC.store(self.regs.pc, std::sync::atomic::Ordering::Relaxed);
-
-        #[cfg(debug_assertions)]
-        {
-            use std::sync::atomic::Ordering;
-            if (0x001480..0x001500).contains(&self.regs.pc) {
-                crate::system_bus::trace::DECOMP_HITS.fetch_add(1, Ordering::Relaxed);
-            }
-            let f = crate::system_bus::trace::FRAME.load(Ordering::Relaxed);
-            if (315..=322).contains(&f) {
-                let mut guard = crate::system_bus::trace::PC_SET.lock().unwrap();
-                guard.get_or_insert_with(Default::default).insert(self.regs.pc);
-            }
-            if self.regs.pc == 0x001E52 {
-                crate::system_bus::trace::ENTRY_HITS.lock().unwrap().push(f);
-            }
-            if self.regs.pc == 0x001E5C {
-                let prev = crate::system_bus::trace::RING.lock().unwrap().back().copied().unwrap_or(0);
-                crate::system_bus::trace::LOOP_HITS.lock().unwrap().push((f, self.regs.d[4], prev));
-            }
-            if (495..=505).contains(&f) {
-                let last = crate::system_bus::trace::LAST_D4.load(Ordering::Relaxed);
-                if last != self.regs.d[4] {
-                    crate::system_bus::trace::LAST_D4.store(self.regs.d[4], Ordering::Relaxed);
-                    eprintln!("[D4CHANGE] f={f} pc=${:06X} d4: {:08X} -> {:08X}", self.regs.pc, last, self.regs.d[4]);
-                }
-            }
-            {
-                let mut ring = crate::system_bus::trace::RING.lock().unwrap();
-                ring.push_back(self.regs.pc);
-                if ring.len() > 40 {
-                    ring.pop_front();
-                }
-                if self.regs.pc == 0x001E5C && (498..=502).contains(&f) {
-                    let mut dump = crate::system_bus::trace::RING_DUMP.lock().unwrap();
-                    if dump.is_empty() {
-                        dump.extend(ring.iter().copied());
-                    }
-                }
-            }
         }
 
         let mut cycles = match self.execute_one(bus) {
@@ -174,33 +120,8 @@ impl Cpu {
         self.halted = false;
 
         let vector = 24 + level as u32;
-        let vector_addr = vector * 4;
-        let old_pc = self.regs.pc;
-        let old_sr = self.regs.sr.bits();
-
-        let target = bus.read_long(vector_addr)?;
-
-        #[cfg(debug_assertions)]
-        eprintln!(
-            "[IRQ VECTOR] level={} old_pc=${:06X} old_sr=${:04X} vector=${} addr=${:06X} target=${:06X}",
-            level,
-            old_pc,
-            old_sr,
-            vector,
-            vector_addr,
-            target
-        );
-
         push_exception(&mut self.regs, bus, vector)?;
         self.regs.sr.set_interrupt_mask(level);
-
-        #[cfg(debug_assertions)]
-        eprintln!(
-            "[IRQ ENTER] level={} new_pc=${:06X} new_sr=${:04X}",
-            level,
-            self.regs.pc,
-            self.regs.sr.bits()
-        );
 
         Ok(44)
     }

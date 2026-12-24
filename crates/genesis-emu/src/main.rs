@@ -111,7 +111,6 @@ use winit::{
 
 use genesis_audio::AudioOut;
 use genesis_core::rom::Rom;
-use genesis_core::bus::Bus;
 use genesis_cpu::{cpu::Cpu, system_bus::SystemBus};
 
 // ── Input state ────────────────────────────────────────────────────────────────
@@ -250,15 +249,6 @@ impl Emulator {
                 }
 
                 if self.bus.vdp.regs.raw[1] & 0x20 != 0 {
-                    #[cfg(debug_assertions)]
-                    eprintln!(
-                        "[VINT QUEUE] frame={} PC=${:06X} SR=${:04X} R1=${:02X}",
-                        self.frame_count,
-                        self.cpu.regs.pc,
-                        self.cpu.regs.sr.bits(),
-                        self.bus.vdp.regs.raw[1]
-                    );
-
                     self.cpu.interrupt(6);
                 }
             }
@@ -709,11 +699,6 @@ fn main() {
         let mut stuck_count = 0u32;
 
         for f in 0..frames {
-            #[cfg(debug_assertions)]
-            {
-                genesis_cpu::system_bus::trace::FRAME.store(f, std::sync::atomic::Ordering::Relaxed);
-                genesis_cpu::system_bus::trace::DATAW_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
-            }
             emu.run_frame();
 
             let r = &emu.cpu.regs;
@@ -740,21 +725,13 @@ fn main() {
                 );
             }
 
-            emu.bus.vdp.print_diag();
-            emu.bus.vdp.print_scroll_diag();
-            {
-                let vram_sum: u64 = emu.bus.vdp.vram.0.iter().map(|&b| b as u64).sum();
-                let cram_sum: u64 = emu.bus.vdp.cram.0.iter().map(|&w| w as u64).sum();
-                #[cfg(debug_assertions)]
-                {
-                    let decomp_hits = genesis_cpu::system_bus::trace::DECOMP_HITS.swap(0, std::sync::atomic::Ordering::Relaxed);
-                    let game_mode = emu.bus.read_byte(0xFFF600).unwrap_or(0xFF);
-                    println!("  [CHK] vram_sum={vram_sum} cram_sum={cram_sum} vram_writes={} decomp_hits={decomp_hits} game_mode={game_mode:02X}", emu.bus.vdp.vram_write_count);
-                    emu.bus.vdp.vram_write_count = 0;
-                }
-                #[cfg(not(debug_assertions))]
-                println!("  [CHK] vram_sum={vram_sum} cram_sum={cram_sum}");
+            if debug_flag {
+                emu.bus.vdp.print_diag();
+                emu.bus.vdp.print_scroll_diag();
             }
+            let vram_sum: u64 = emu.bus.vdp.vram.0.iter().map(|&b| b as u64).sum();
+            let cram_sum: u64 = emu.bus.vdp.cram.0.iter().map(|&w| w as u64).sum();
+            println!("  [CHK] vram_sum={vram_sum} cram_sum={cram_sum}");
             println!("Frame {f:4}: PC={pc:06X} D0={:08X} D1={:08X} SR={:04X}  \
           VDP_scan={:3} display={} halted={}  \
           VDP_R0={:02X} R1={:02X} R12={:02X} STATUS={:04X}  \
@@ -770,87 +747,6 @@ fn main() {
                      emu.bus.apu.bus_req,
                      emu.bus.apu.in_reset,
                      emu.bus.apu.z80.pc());
-        }
-
-        #[cfg(debug_assertions)]
-        {
-            let guard = genesis_cpu::system_bus::trace::PC_SET.lock().unwrap();
-            if let Some(set) = guard.as_ref() {
-                let pcs: Vec<String> = set.iter().map(|pc| format!("{pc:06X}")).collect();
-                println!("[PCSET] {} unique PCs in frames 293-296: {}", pcs.len(), pcs.join(" "));
-            }
-        }
-        #[cfg(debug_assertions)]
-        {
-            let nt_base = emu.bus.vdp.regs.plane_a_base();
-            println!("[NTDUMP] plane_a_base=${nt_base:04X}");
-            for row in [2u32, 8, 14, 20] {
-                let mut line = String::new();
-                for col in 0..40u32 {
-                    let addr = (nt_base + (row * 40 + col) * 2) as u16;
-                    let entry = emu.bus.vdp.vram.read_word(addr);
-                    line.push_str(&format!("{entry:04X} "));
-                }
-                println!("[NTDUMP] row={row} (full entry): {line}");
-            }
-            // Survey distinct tile pattern content in the VRAM pattern table
-            // to see if the decompressor wrote varied tile data anywhere.
-            let mut distinct = std::collections::HashSet::new();
-            let mut nonzero_tiles = 0u32;
-            for tile in 0u32..0x100 {
-                let pat_addr = (tile * 32) as usize;
-                let bytes = &emu.bus.vdp.vram.0[pat_addr..pat_addr + 32];
-                if bytes.iter().any(|&b| b != 0) {
-                    nonzero_tiles += 1;
-                }
-                distinct.insert(bytes.to_vec());
-            }
-            println!("[NTDUMP] tiles 0..0x100: nonzero={nonzero_tiles} distinct_patterns={}", distinct.len());
-            // Dump pattern bytes for a tile from the glitched left area vs the correct right area
-            for &(row, col, label) in &[(8u32, 3u32, "left"), (8u32, 30u32, "right")] {
-                let addr = (nt_base + (row * 40 + col) * 2) as u16;
-                let entry = emu.bus.vdp.vram.read_word(addr);
-                let tile = (entry & 0x07FF) as u32;
-                let pat_addr = tile * 32;
-                let mut bytes = Vec::new();
-                for i in 0..32u32 {
-                    bytes.push(emu.bus.vdp.vram.0[(pat_addr + i) as usize & 0xFFFF]);
-                }
-                println!("[NTDUMP] {label} row={row} col={col} entry={entry:04X} tile={tile:04X} pat@{pat_addr:04X}={bytes:02X?}");
-            }
-        }
-
-        #[cfg(debug_assertions)]
-        {
-            let hits = genesis_cpu::system_bus::trace::ENTRY_HITS.lock().unwrap();
-            println!("[ENTRY1E52] count={} frames={:?}", hits.len(), &hits[..]);
-            let loop_hits = genesis_cpu::system_bus::trace::LOOP_HITS.lock().unwrap();
-            println!("[LOOP1E5C] count={} first20={:?} last20={:?}", loop_hits.len(),
-                &loop_hits[..loop_hits.len().min(20)],
-                &loop_hits[loop_hits.len().saturating_sub(20)..]);
-            let ring_dump = genesis_cpu::system_bus::trace::RING_DUMP.lock().unwrap();
-            let pcs: Vec<String> = ring_dump.iter().map(|pc| format!("{pc:06X}")).collect();
-            println!("[RINGDUMP before 1E5C] {}", pcs.join(" "));
-        }
-        #[cfg(debug_assertions)]
-        {
-            let f626 = emu.bus.read_byte(0xFFF626).unwrap_or(0xFF);
-            let f627 = emu.bus.read_byte(0xFFF627).unwrap_or(0xFF);
-            let f6f8 = emu.bus.read_word(0xFFF6F8).unwrap_or(0xFFFF);
-            let f684 = emu.bus.read_word(0xFFF684).unwrap_or(0xFFFF);
-            let f600 = emu.bus.read_byte(0xFFF600).unwrap_or(0xFF);
-            let f605 = emu.bus.read_byte(0xFFF605).unwrap_or(0xFF);
-            let f614 = emu.bus.read_word(0xFFF614).unwrap_or(0xFFFF);
-            let f62a = emu.bus.read_byte(0xFFF62A).unwrap_or(0xFF);
-            println!("[RAMDUMP] f600={f600:02X} f605={f605:02X} f614={f614:04X} f626={f626:02X} f627={f627:02X} f62a={f62a:02X} f684={f684:04X} f6f8={f6f8:04X}");
-            for base in [0xFFFB00u32, 0xFFFA80, 0xFFFA00] {
-                let mut line = String::new();
-                for i in 0..0x20u32 {
-                    let b = emu.bus.read_byte(base + i).unwrap_or(0xFF);
-                    line.push_str(&format!("{b:02X} "));
-                }
-                println!("[RAMDUMP] @{base:06X}: {line}");
-            }
         }
 
         emu.save_screenshot("trace.ppm");

@@ -67,9 +67,6 @@ pub struct Vdp {
 
     // FIFO: 4-entry write buffer between CPU and VDP memory
     fifo_count: u8,
-
-    #[cfg(debug_assertions)]
-    pub vram_write_count: u64,
 }
 
 impl Default for Vdp {
@@ -124,8 +121,6 @@ impl Vdp {
             screen_h,
             status: STATUS_FIFO_EMPTY,
             fifo_count: 0,
-            #[cfg(debug_assertions)]
-            vram_write_count: 0,
         };
         // Reset H-interrupt counter
         vdp.h_int_counter = vdp.regs.h_int_counter();
@@ -221,10 +216,6 @@ impl Vdp {
 
         if is_dma && self.regs.dma_enabled() {
             let dma_mode = self.regs.dma_mode();
-            #[cfg(debug_assertions)]
-            eprintln!("[DMA TRIGGER] mode={dma_mode} len={} src={:06X} vram_addr={:04X} R19={:02X} R20={:02X} R21={:02X} R22={:02X} R23={:02X}",
-                      self.regs.dma_length(), self.regs.dma_source(), self.vram_addr,
-                      self.regs.raw[19], self.regs.raw[20], self.regs.raw[21], self.regs.raw[22], self.regs.raw[23]);
             if dma_mode == 2 {
                 self.dma_fill_pending = true;
             } else {
@@ -254,8 +245,6 @@ impl Vdp {
             AccessMode::Vram => {
                 self.vram.write_word(self.vram_addr, val);
                 self.vram_addr = self.vram_addr.wrapping_add(inc);
-                #[cfg(debug_assertions)]
-                { self.vram_write_count += 1; }
             }
             AccessMode::Cram => {
                 self.cram.write_word(self.vram_addr as u8, val);
