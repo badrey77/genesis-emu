@@ -606,7 +606,10 @@ dependencies = [
 name = "genesis-disasm"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "genesis-core",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

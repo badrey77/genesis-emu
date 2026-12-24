@@ -6,3 +6,8 @@ edition = "2021"
 [dependencies]
 genesis-core = { path = "../genesis-core" }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+flate2 = "1"
