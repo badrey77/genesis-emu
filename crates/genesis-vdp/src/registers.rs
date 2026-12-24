@@ -178,15 +178,6 @@ impl VdpRegisters {
         if self.is_v30() { 240 } else { 224 }
     }
 
-    // Temporary compatibility alias.
-    // render.rs still calls is_pal().
-    pub fn total_lines(&self) -> u32 {
-        262
-    }
-
-    pub fn is_pal(&self) -> bool {
-        false
-    }
     pub fn v_int_enabled(&self)   -> bool { self.mode2().contains(Mode2::V_INT_EN) }
     pub fn h_int_enabled(&self)   -> bool { self.mode1().contains(Mode1::H_INT_EN) }
     pub fn dma_enabled(&self)     -> bool { self.mode2().contains(Mode2::DMA_EN) }

@@ -100,6 +100,27 @@ impl Joypad {
     }
 }
 
+// ── Console region ────────────────────────────────────────────────────────────
+
+/// Where the emulated console was sold. Only European consoles are PAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleRegion { Japan, Usa, Europe }
+
+impl ConsoleRegion {
+    /// Pick a console for a ROM header region field such as "J", "E" or "JUE".
+    /// 60 Hz is preferred; PAL is used only when Europe is the sole region.
+    pub fn from_header(field: &str) -> Self {
+        let has = |c| field.contains(c);
+        if has('U') { ConsoleRegion::Usa }
+        else if has('E') {
+            // "JE" keeps an overseas NTSC console.
+            if has('J') { ConsoleRegion::Usa } else { ConsoleRegion::Europe }
+        }
+        else if has('J') { ConsoleRegion::Japan }
+        else { ConsoleRegion::Usa }
+    }
+}
+
 // ── System bus ────────────────────────────────────────────────────────────────
 
 pub struct SystemBus {
@@ -136,28 +157,12 @@ impl SystemBus {
             0
         };
 
-        // Derive hardware version byte from ROM region field (0x1F0..0x1F2).
-        // Common values: "J"=Japan, "U"=USA, "E"=Europe, "JUE"=all, "JU"=NTSC all.
-        // Bit 7: 0=domestic(JP), 1=overseas  Bit 6: 0=NTSC, 1=PAL  Bits 3:0: rev=0
-        let version_byte = {
-            let r = &rom.header.region;
-            let has_j = r.contains('J');
-            let has_u = r.contains('U');
-            let has_e = r.contains('E');
-            // Overseas if any non-Japan territory is listed, or no territory specified
-            let overseas = has_u || has_e || (!has_j && !has_u && !has_e);
-            // PAL only if Europe is the sole region (no J or U)
-            let pal = has_e && !has_j && !has_u;
-            let mut v: u8 = 0;
-            if overseas { v |= 0x80; }
-            if pal      { v |= 0x40; }
-            v
-        };
+        let region = ConsoleRegion::from_header(&rom.header.region);
 
         let mut apu = Apu::new();
         apu.z80.bus.cart = rom.data.as_slice().into();
 
-        SystemBus {
+        let mut bus = SystemBus {
             rom,
             ram: Box::new([0u8; 0x10000]),
             vdp: Vdp::new(),
@@ -171,8 +176,23 @@ impl SystemBus {
             sram_end,
             dma_cycles_remaining: 0,
             tmss_reg: 0,
-            version_byte,
-        }
+            version_byte: 0,
+        };
+        bus.set_region(region);
+        bus
+    }
+
+    /// Make this a console sold in `region`: version byte, video standard and
+    /// clocks. Call before the first frame.
+    pub fn set_region(&mut self, region: ConsoleRegion) {
+        self.version_byte = match region {
+            ConsoleRegion::Japan  => 0x00,
+            ConsoleRegion::Usa    => 0x80,
+            ConsoleRegion::Europe => 0xC0,
+        };
+        self.vdp.set_pal(region == ConsoleRegion::Europe);
+        // The Z80 runs at master clock / 15, rounded to the nearest Hz.
+        self.apu.set_z80_clock((self.vdp.master_clock() + 7) / 15);
     }
 
     /// Save battery SRAM to a file (no-op if this ROM has no SRAM).
@@ -464,6 +484,28 @@ mod tests {
         raw[0x04] = 0xAB;
         let rom = Rom::load(&raw).unwrap();
         SystemBus::new(rom)
+    }
+
+    #[test]
+    fn region_from_header() {
+        use ConsoleRegion::*;
+        for (field, region) in [("J", Japan), ("U", Usa), ("E", Europe), ("JUE", Usa),
+                                ("JU", Usa), ("JE", Usa), ("UE", Usa), ("", Usa)] {
+            assert_eq!(ConsoleRegion::from_header(field), region, "{field}");
+        }
+    }
+
+    #[test]
+    fn region_sets_version_byte_and_vdp_together() {
+        let mut bus = make_bus();
+        for (region, version, pal) in [(ConsoleRegion::Europe, 0xC0, true),
+                                       (ConsoleRegion::Usa, 0x80, false),
+                                       (ConsoleRegion::Japan, 0x00, false)] {
+            bus.set_region(region);
+            assert_eq!(bus.read_byte(0xA10001).unwrap(), version);
+            assert_eq!(bus.vdp.is_pal(), pal);
+            assert_eq!(bus.read_word(0xC00004).unwrap() & 1, pal as u16);
+        }
     }
 
     #[test]

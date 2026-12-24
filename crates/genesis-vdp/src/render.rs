@@ -33,6 +33,9 @@ const STATUS_VINT:      u16 = 0x0080;
 const STATUS_FIFO_FULL: u16 = 0x0100;
 const STATUS_FIFO_EMPTY:u16 = 0x0200;
 
+/// Master clock ticks per scanline, on both systems.
+pub const MASTER_CLOCKS_PER_LINE: u32 = 3420;
+
 // ── VDP struct ────────────────────────────────────────────────────────────────
 
 pub struct Vdp {
@@ -49,6 +52,9 @@ pub struct Vdp {
     pub pending_dma: bool,
     dma_fill_pending: bool,
     dma_fill_byte:    u8,
+
+    /// PAL console (50 Hz). A property of the machine, not of any register.
+    pal: bool,
 
     // Timing
     pub scanline:    u32,
@@ -111,6 +117,7 @@ impl Vdp {
             pending_dma: false,
             dma_fill_pending: false,
             dma_fill_byte: 0,
+            pal: false,
             scanline: 0,
             h_int_counter: 0,
             frame: 0,
@@ -127,12 +134,26 @@ impl Vdp {
         vdp
     }
 
+    // ── Video standard ────────────────────────────────────────────────────────
+
+    /// Select PAL or NTSC. Call before the first frame.
+    pub fn set_pal(&mut self, pal: bool) { self.pal = pal; }
+    pub fn is_pal(&self) -> bool { self.pal }
+
+    /// Scanlines per frame, including blanking.
+    pub fn total_lines(&self) -> u32 { if self.pal { 313 } else { 262 } }
+
+    /// Console master clock in Hz.
+    pub fn master_clock(&self) -> u32 { if self.pal { 53_203_424 } else { 53_693_175 } }
+
+    fn pal_status(&self) -> u16 { if self.pal { STATUS_PAL } else { 0 } }
+
     // ── Port interface ────────────────────────────────────────────────────────
 
     /// Read the status register (16-bit, also resets ctrl state)
     pub fn read_status(&mut self) -> u16 {
         self.ctrl_state = CtrlState::Lo;
-        let s = self.status;
+        let s = self.status | self.pal_status();
         // Clear VINT and collision flags on read
         self.v_int_pending = false;
         self.status &= !(STATUS_VINT | STATUS_SCOL | STATUS_SOVR);        s
@@ -140,18 +161,24 @@ impl Vdp {
 
     /// Non-consuming status peek (for bus read_word which takes &self)
     pub fn status_peek(&self) -> u16 {
-        self.status | STATUS_FIFO_EMPTY
+        self.status | self.pal_status() | STATUS_FIFO_EMPTY
     }
 
     /// Read HV counter: high byte = H position (0 — no sub-scanline tracking),
-    /// low byte = V counter with NTSC/PAL wrap for lines ≥ 256.
+    /// low byte = V counter. The 9-bit counter jumps once during blanking so
+    /// that it ends each frame at 0x1FF; only its low 8 bits are readable.
     pub fn read_hv(&self) -> u16 {
-        let vc: u8 = match self.scanline {
-            s @ 0..=255 => s as u8,
-            // NTSC: lines 256-261 → V counter jumps to 0xE8..=0xED
-            s if !self.regs.is_pal() => 0xE8u8.wrapping_add((s - 256) as u8),
-            // PAL: lines 256-312 → V counter continues from 0xCA
-            s => 0xCAu8.wrapping_add((s - 256) as u8),
+        let last_before_jump = match (self.pal, self.regs.is_v30()) {
+            (false, false) => 0xEA,
+            (true,  false) => 0x102,
+            (true,  true)  => 0x10A,
+            // Not a valid mode: the counter never reaches its jump in 262 lines.
+            (false, true)  => 0x106,
+        };
+        let vc = if self.scanline > last_before_jump {
+            (0x200 + self.scanline - self.total_lines()) as u8
+        } else {
+            self.scanline as u8
         };
         // H counter (high byte): we don't track intra-scanline position;
         // returning 0 is correct when the read happens at the start of a line.
@@ -305,7 +332,7 @@ impl Vdp {
         }
 
         let active_h = self.regs.screen_height();
-        let total    = self.regs.total_lines();
+        let total    = self.total_lines();
         let mut v_int = false;
         let mut h_int = false;
 
@@ -858,6 +885,67 @@ mod tests {
         vdp.write_ctrl(0x8108); // R1 = 0x08
         assert_eq!(vdp.screen_height(), 240);
         assert_eq!(vdp.framebuffer.len(), 256 * 240 * 4);
+    }
+
+    /// V counter for every line of one frame.
+    fn v_counters(pal: bool, v30: bool) -> Vec<u8> {
+        let mut vdp = Vdp::new();
+        vdp.set_pal(pal);
+        if v30 { vdp.write_ctrl(0x8108); }
+        let mut seq = Vec::new();
+        loop {
+            seq.push(vdp.read_hv() as u8);
+            vdp.step_scanline();
+            if vdp.scanline == 0 { return seq; }
+        }
+    }
+
+    /// Counter values 0..=last, then `resume`..=0x1FF.
+    fn jump_sequence(last: u32, resume: u32) -> Vec<u8> {
+        (0..=last).chain(resume..=0x1FF).map(|v| v as u8).collect()
+    }
+
+    #[test]
+    fn v_counter_ntsc() {
+        let seq = v_counters(false, false);
+        assert_eq!(seq.len(), 262);
+        assert_eq!(seq, jump_sequence(0xEA, 0x1E5));
+    }
+
+    #[test]
+    fn v_counter_pal_224_lines() {
+        let seq = v_counters(true, false);
+        assert_eq!(seq.len(), 313);
+        assert_eq!(seq, jump_sequence(0x102, 0x1CA));
+    }
+
+    #[test]
+    fn v_counter_pal_240_lines() {
+        let seq = v_counters(true, true);
+        assert_eq!(seq.len(), 313);
+        assert_eq!(seq, jump_sequence(0x10A, 0x1D2));
+    }
+
+    #[test]
+    fn ntsc_240_lines_still_completes_frames() {
+        let seq = v_counters(false, true);
+        assert_eq!(seq, (0..262).map(|v| v as u8).collect::<Vec<_>>());
+        let mut vdp = Vdp::new();
+        vdp.write_ctrl(0x8168); // display, V-int, V30
+        let v_ints = (0..262 * 3).filter(|_| vdp.step_scanline().0).count();
+        assert_eq!((v_ints, vdp.frame, vdp.scanline), (3, 3, 0));
+    }
+
+    #[test]
+    fn status_bit_0_reports_pal() {
+        let mut vdp = Vdp::new();
+        assert_eq!((vdp.read_status() & 1, vdp.status_peek() & 1), (0, 0));
+        vdp.set_pal(true);
+        assert_eq!((vdp.read_status() & 1, vdp.status_peek() & 1), (1, 1));
+        // The 240-line register bit does not change the console type.
+        vdp.set_pal(false);
+        vdp.write_ctrl(0x8108);
+        assert_eq!(vdp.read_status() & 1, 0);
     }
 
     #[test]
