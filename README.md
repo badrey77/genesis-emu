@@ -129,3 +129,7 @@ cargo test --release --workspace
 ```
 
 Without those files, this second command fails.
+
+## License
+
+[MIT](LICENSE)
