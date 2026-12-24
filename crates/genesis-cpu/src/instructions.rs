@@ -7,7 +7,7 @@
 
 use genesis_core::{bus::Bus, error::{GenesisError, Result}};
 use crate::{
-    addressing::{resolve_ea, read_ea, write_ea, ResolvedEa, Size},
+    addressing::{lea_cycles, resolve_ea, read_ea, write_ea, ResolvedEa, Size},
     registers::{Registers, StatusRegister},
 };
 
@@ -81,6 +81,71 @@ pub fn update_flags_cmp(sr: &mut StatusRegister, src: u32, dst: u32, result: u32
     update_nz(sr, result & size.mask(), size);
 }
 
+// ── Cycle counts ──────────────────────────────────────────────────────────────
+
+/// Cycles to change an operand in place. `ec` is the time for its address.
+fn modify_cycles(ea: ResolvedEa, size: Size, ec: u32) -> u32 {
+    match (ea, size) {
+        (ResolvedEa::Memory(_), Size::Long) => 12 + ec,
+        (ResolvedEa::Memory(_), _)          => 8 + ec,
+        (_, Size::Long)                     => 6,
+        _                                   => 4,
+    }
+}
+
+/// Cycles for a long operation from `ea` to a register. Without a memory read
+/// to overlap with, the second half of the addition takes 2 more.
+fn long_to_register_cycles(ea: ResolvedEa, ec: u32) -> u32 {
+    if matches!(ea, ResolvedEa::Memory(_)) { 6 + ec } else { 8 + ec }
+}
+
+/// JMP takes as long as LEA plus the refill of the prefetch queue, part of
+/// which overlaps with reading an extension word.
+fn jmp_cycles(mode: u8, reg: u8) -> u32 {
+    match (mode, reg) {
+        (0b010, _) => 8,
+        (0b111, 0b001) => 12,
+        (0b110, _) | (0b111, 0b011) => 14,
+        _ => 10,
+    }
+}
+
+/// DIVU without the operand fetch, following the microcode bit by bit.
+fn divu_cycles(mut dividend: u32, divisor: u32) -> u32 {
+    if dividend >> 16 >= divisor { return 10; } // overflow found at once
+    let divisor = divisor << 16;
+    let mut half_cycles = 38;
+    for _ in 0..15 {
+        let top = dividend & 0x8000_0000 != 0;
+        dividend <<= 1;
+        if top {
+            dividend = dividend.wrapping_sub(divisor);
+        } else {
+            half_cycles += 2;
+            if dividend >= divisor {
+                dividend -= divisor;
+                half_cycles -= 1;
+            }
+        }
+    }
+    half_cycles * 2
+}
+
+/// DIVS without the operand fetch.
+fn divs_cycles(dividend: i32, divisor: i32) -> u32 {
+    let mut half_cycles = if dividend < 0 { 7 } else { 6 };
+    let (abs_dividend, abs_divisor) = (dividend.unsigned_abs(), divisor.unsigned_abs());
+    if abs_dividend >> 16 >= abs_divisor { return (half_cycles + 2) * 2; }
+    half_cycles += 55;
+    if divisor >= 0 {
+        if dividend >= 0 { half_cycles -= 1; } else { half_cycles += 1; }
+    }
+    // One more for every 0 among the upper 15 bits of the quotient.
+    let quotient = (abs_dividend / abs_divisor) as u16;
+    half_cycles += (!quotient >> 1).count_ones();
+    half_cycles * 2
+}
+
 // ── Instruction implementations ───────────────────────────────────────────────
 
 /// MOVE — copy src EA to dst EA, set N/Z/V=0/C=0
@@ -112,6 +177,8 @@ pub fn exec_move(
     if written.is_err() { move_write_fault(op, size, dst_ea, regs); }
     written?;
 
+    // The decrement is hidden behind the prefetch.
+    let dc = if dst_mode == 0b100 { dc - 2 } else { dc };
     Ok(4 + sc + dc)
 }
 
@@ -223,7 +290,13 @@ pub fn exec_alu(
         write_ea(ea, size, result, regs, bus)?;
     }
 
-    Ok(if dir == 0 { 4 + ec } else { 8 + ec })
+    Ok(match (dir, size) {
+        (0, Size::Long) => long_to_register_cycles(ea, ec),
+        (0, _) => 4 + ec,
+        // EOR to a register
+        (_, Size::Long) if !matches!(ea, ResolvedEa::Memory(_)) => 8,
+        _ => modify_cycles(ea, size, ec),
+    })
 }
 
 /// ADDA/SUBA — add/subtract EA to/from An (no flags)
@@ -247,7 +320,7 @@ pub fn exec_adda_suba(
         cur.wrapping_add(val)
     };
     regs.write_an(an, result);
-    Ok(8 + ec)
+    Ok(if size == Size::Long { long_to_register_cycles(ea, ec) } else { 8 + ec })
 }
 
 /// ADDQ/SUBQ — add/subtract 3-bit immediate (1–8) to EA
@@ -268,7 +341,7 @@ pub fn exec_addq_subq(
         let cur = read_ea(ea, Size::Long, regs, bus)?;
         let result = if is_sub { cur.wrapping_sub(imm) } else { cur.wrapping_add(imm) };
         write_ea(ea, Size::Long, result, regs, bus)?;
-        return Ok(8 + ec);
+        return Ok(8);
     }
 
     let dst = read_ea(ea, size, regs, bus)?;
@@ -282,7 +355,10 @@ pub fn exec_addq_subq(
         r
     };
     write_ea(ea, size, result, regs, bus)?;
-    Ok(8 + ec)
+    Ok(match (ea, size) {
+        (ResolvedEa::DataReg(_), Size::Long) => 8,
+        _ => modify_cycles(ea, size, ec),
+    })
 }
 
 /// ADDI/SUBI/ANDI/ORI/EORI — ALU with full immediate
@@ -324,13 +400,22 @@ pub fn exec_imm_alu(
         0xC => { // CMPI — just set flags, don't write
             let r = dst.wrapping_sub(imm);
             update_flags_cmp(&mut regs.sr, imm, dst, r, size);
-            return Ok(8 + ec);
+            return Ok(match (ea, size) {
+                (ResolvedEa::Memory(_), Size::Long) => 12 + ec,
+                (_, Size::Long) => 14,
+                _ => 8 + ec,
+            });
         }
         _ => return Err(GenesisError::Cpu(format!("exec_imm_alu: bad op {op:#06X}"))),
     };
 
     write_ea(ea, size, result, regs, bus)?;
-    Ok(8 + ec)
+    Ok(match (ea, size) {
+        (ResolvedEa::Memory(_), Size::Long) => 20 + ec,
+        (ResolvedEa::Memory(_), _) => 12 + ec,
+        (_, Size::Long) => 16,
+        _ => 8,
+    })
 }
 
 /// CMP — compare EA with Dn (sets flags, no write)
@@ -347,7 +432,7 @@ pub fn exec_cmp(
     let dst = regs.d[dn] & size.mask();
     let result = dst.wrapping_sub(src);
     update_flags_cmp(&mut regs.sr, src, dst, result, size);
-    Ok(4 + ec)
+    Ok(if size == Size::Long { 6 + ec } else { 4 + ec })
 }
 
 /// CMPA — compare EA with An
@@ -381,7 +466,7 @@ pub fn exec_clr(
     write_ea(ea, size, 0, regs, bus)?;
     regs.sr.remove(StatusRegister::N | StatusRegister::V | StatusRegister::C);
     regs.sr.insert(StatusRegister::Z);
-    Ok(8 + ec)
+    Ok(modify_cycles(ea, size, ec))
 }
 
 /// TST — test EA, set N/Z, clear V/C
@@ -410,7 +495,7 @@ pub fn exec_neg(
     let result = 0u32.wrapping_sub(val);
     update_flags_sub(&mut regs.sr, val, 0, result, size);
     write_ea(ea, size, result, regs, bus)?;
-    Ok(8 + ec)
+    Ok(modify_cycles(ea, size, ec))
 }
 
 /// NOT — bitwise NOT of EA
@@ -426,7 +511,7 @@ pub fn exec_not(
     regs.sr.remove(StatusRegister::V | StatusRegister::C);
     update_nz(&mut regs.sr, result, size);
     write_ea(ea, size, result, regs, bus)?;
-    Ok(8 + ec)
+    Ok(modify_cycles(ea, size, ec))
 }
 
 /// EXT — sign-extend Dn
@@ -464,13 +549,13 @@ pub fn exec_lea(
     let an      = ((op >> 9) & 7) as usize;
     let ea_mode = ((op >> 3) & 7) as u8;
     let ea_reg  = (op & 7) as u8;
-    let (ea, ec) = resolve_ea(ea_mode, ea_reg, Size::Long, regs, bus)?;
+    let (ea, _) = resolve_ea(ea_mode, ea_reg, Size::Long, regs, bus)?;
     let addr = match ea {
         ResolvedEa::Memory(a) => a,
         _ => return Err(GenesisError::Cpu("LEA: non-memory EA".into())),
     };
     regs.write_an(an, addr);
-    Ok(4 + ec)
+    Ok(lea_cycles(ea_mode, ea_reg))
 }
 
 /// PEA — push effective address onto stack
@@ -480,7 +565,7 @@ pub fn exec_pea(
 ) -> Result<u32> {
     let ea_mode = ((op >> 3) & 7) as u8;
     let ea_reg  = (op & 7) as u8;
-    let (ea, ec) = resolve_ea(ea_mode, ea_reg, Size::Long, regs, bus)?;
+    let (ea, _) = resolve_ea(ea_mode, ea_reg, Size::Long, regs, bus)?;
     let addr = match ea {
         ResolvedEa::Memory(a) => a,
         _ => return Err(GenesisError::Cpu("PEA: non-memory EA".into())),
@@ -488,7 +573,7 @@ pub fn exec_pea(
     let sp = regs.read_an(7).wrapping_sub(4);
     regs.write_an(7, sp);
     bus.write_long(sp, addr)?;
-    Ok(12 + ec)
+    Ok(8 + lea_cycles(ea_mode, ea_reg))
 }
 
 /// LINK — allocate stack frame
@@ -655,19 +740,23 @@ pub fn exec_scc(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32
     };
 
     write_ea(ea, Size::Byte, if set { 0xFF } else { 0x00 }, regs, bus)?;
-    Ok(if set { 8 } else { 6 } + ec)
+    Ok(match ea {
+        ResolvedEa::Memory(_) => 8 + ec,
+        _ if set => 6,
+        _ => 4,
+    })
 }
 
 /// JMP — jump to EA
 pub fn exec_jmp(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32> {
     let ea_mode = ((op >> 3) & 7) as u8;
     let ea_reg  = (op & 7) as u8;
-    let (ea, ec) = resolve_ea(ea_mode, ea_reg, Size::Long, regs, bus)?;
+    let (ea, _) = resolve_ea(ea_mode, ea_reg, Size::Long, regs, bus)?;
     regs.pc = match ea {
         ResolvedEa::Memory(a) => a,
         _ => return Err(GenesisError::Cpu("JMP: non-memory EA".into())),
     };
-    Ok(4 + ec)
+    Ok(jmp_cycles(ea_mode, ea_reg))
 }
 
 /// JSR — jump to subroutine
@@ -675,7 +764,7 @@ pub fn exec_jsr(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32
     let ea_mode = ((op >> 3) & 7) as u8;
     let ea_reg  = (op & 7) as u8;
     // Resolve EA with real regs so PC advances past extension words BEFORE we push
-    let (ea, ec) = resolve_ea(ea_mode, ea_reg, Size::Long, regs, bus)?;
+    let (ea, _) = resolve_ea(ea_mode, ea_reg, Size::Long, regs, bus)?;
     let target = match ea {
         ResolvedEa::Memory(a) => a,
         _ => return Err(GenesisError::Cpu("JSR: non-memory EA".into())),
@@ -685,14 +774,14 @@ pub fn exec_jsr(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32
     // the original (un-modified) SSP.
     if target & 1 != 0 {
         regs.pc = target;
-        return Ok(16 + ec);
+        return Ok(jmp_cycles(ea_mode, ea_reg));
     }
     let ret_addr = regs.pc; // PC now points past the full instruction
     let sp = regs.read_an(7).wrapping_sub(4);
     regs.write_an(7, sp);
     bus.write_long(sp, ret_addr)?;
     regs.pc = target;
-    Ok(16 + ec)
+    Ok(8 + jmp_cycles(ea_mode, ea_reg))
 }
 
 /// RTS — return from subroutine
@@ -737,14 +826,14 @@ pub fn exec_nop() -> u32 { 4 }
 pub fn exec_trap(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32> {
     let vector = (op & 0xF) as u32;
     push_exception(regs, bus, 32 + vector)?;
-    Ok(38)
+    Ok(34)
 }
 
 /// TRAPV — trap if overflow set
 pub fn exec_trapv(regs: &mut Registers, bus: &mut impl Bus) -> Result<u32> {
     if regs.sr.contains(StatusRegister::V) {
         push_exception(regs, bus, 7)?;
-        Ok(38)
+        Ok(34)
     } else {
         Ok(4)
     }
@@ -860,7 +949,7 @@ pub fn exec_nbcd(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     let res = bcd_sub(0, dst, regs.sr.contains(StatusRegister::X));
     update_flags_bcd(&mut regs.sr, res);
     write_ea(ea, Size::Byte, res.0 as u32, regs, bus)?;
-    Ok(6 + ea_cycles)
+    Ok(if matches!(ea, ResolvedEa::Memory(_)) { 8 + ea_cycles } else { 6 })
 }
 
 /// TAS — test a byte, then set its top bit
@@ -905,7 +994,8 @@ pub fn exec_chk(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32
     if val < 0 || val > bound {
         regs.sr.set(StatusRegister::N, val < 0);
         push_exception(regs, bus, 6)?;
-        return Ok(40 + ea_cycles);
+        // The upper bound is tested first.
+        return Ok(if val > bound { 38 } else { 40 } + ea_cycles);
     }
     Ok(10 + ea_cycles)
 }
@@ -922,7 +1012,7 @@ pub fn exec_mulu(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     regs.d[dn] = result;
     regs.sr.remove(StatusRegister::V | StatusRegister::C);
     update_nz(&mut regs.sr, result, Size::Long);
-    Ok(70 + ec) // 38+2n cycles; approximate
+    Ok(38 + 2 * src.count_ones() + ec)
 }
 
 /// MULS — signed 16×16→32 multiply
@@ -937,7 +1027,9 @@ pub fn exec_muls(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     regs.d[dn] = result;
     regs.sr.remove(StatusRegister::V | StatusRegister::C);
     update_nz(&mut regs.sr, result, Size::Long);
-    Ok(70 + ec)
+    // 2 cycles for every change between neighbouring bits of the multiplier.
+    let changes = (src as u16 ^ (src << 1) as u16).count_ones();
+    Ok(38 + 2 * changes + ec)
 }
 
 /// DIVU — unsigned 32/16 divide
@@ -950,7 +1042,7 @@ pub fn exec_divu(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     if divisor == 0 {
         regs.sr.remove(StatusRegister::N | StatusRegister::Z | StatusRegister::V | StatusRegister::C);
         push_exception(regs, bus, 5)?; // divide-by-zero vector
-        return Ok(38);
+        return Ok(38 + ec);
     }
     let dividend = regs.d[dn];
     let quotient  = dividend / divisor;
@@ -959,13 +1051,13 @@ pub fn exec_divu(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
         // Overflow: V=1, C=0, N/Z/X unchanged
         regs.sr.insert(StatusRegister::V);
         regs.sr.remove(StatusRegister::C);
-        return Ok(140 + ec);
+        return Ok(divu_cycles(dividend, divisor) + ec);
     }
     regs.d[dn] = (remainder << 16) | (quotient & 0xFFFF);
     // Normal: V=0, C=0, N/Z from quotient word, X not affected
     regs.sr.remove(StatusRegister::V | StatusRegister::C);
     update_nz(&mut regs.sr, quotient & 0xFFFF, Size::Word);
-    Ok(140 + ec)
+    Ok(divu_cycles(dividend, divisor) + ec)
 }
 
 /// ASL/ASR/LSL/LSR/ROL/ROR/ROXL/ROXR
@@ -998,7 +1090,8 @@ pub fn exec_shift(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus)
     let (result, shift_cycles) = do_shift(kind, dir_left, val, count, size, &mut regs.sr);
     let mask = size.mask();
     regs.d[dn] = (regs.d[dn] & !mask) | (result & mask);
-    Ok(6 + shift_cycles + (count * 2))
+    let base = if size == Size::Long { 8 } else { 6 };
+    Ok(base + shift_cycles + count * 2)
 }
 
 fn do_shift(
@@ -1211,7 +1304,16 @@ pub fn exec_bit_op(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<
         write_ea(ea, size, result, regs, bus)?;
     }
 
-    Ok(8 + ec)
+    let fetch = if imm_bit { 4 } else { 0 };
+    Ok(fetch + match (ea, kind) {
+        (ResolvedEa::DataReg(_), 0) => 6,
+        // Bits in the upper half take one more step.
+        (ResolvedEa::DataReg(_), 2) => if bit_num < 16 { 8 } else { 10 },
+        (ResolvedEa::DataReg(_), _) => if bit_num < 16 { 6 } else { 8 },
+        (ResolvedEa::Immediate(_), _) => 6 + ec,
+        (_, 0) => 4 + ec,
+        _ => 8 + ec,
+    })
 }
 
 /// MOVEM — move multiple registers to/from memory
@@ -1335,7 +1437,15 @@ pub fn exec_movem(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u
         if ea_mode == 0b011 { regs.write_an(ea_reg as usize, addr); } // post-inc update
     }
 
-    Ok(12 + count * size.bytes() * 2)
+    // Loading reads one word more than needed.
+    let base = 4 + lea_cycles(ea_mode, ea_reg) + if dir { 4 } else { 0 };
+    // Unlike LEA, the indexed modes take 2 more than an absolute long.
+    let base = match (ea_mode, ea_reg) {
+        (0b011 | 0b100, _) => if dir { 12 } else { 8 },
+        (0b110, _) | (0b111, 0b011) => base - 2,
+        _ => base,
+    };
+    Ok(base + count * size.bytes() * 2)
 }
 
 /// EXG — exchange two registers
@@ -1427,7 +1537,7 @@ pub fn exec_move_from_sr(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> R
     // M68000 reads destination before writing (bus cycle, value discarded)
     let _ = read_ea(ea, Size::Word, regs, bus)?;
     write_ea(ea, Size::Word, val, regs, bus)?;
-    Ok(8 + ec)
+    Ok(if matches!(ea, ResolvedEa::Memory(_)) { 8 + ec } else { 6 })
 }
 
 /// MOVE USP — move between USP and An (supervisor only)
@@ -1465,7 +1575,7 @@ pub fn exec_negx(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus) 
     // Z: cleared if result nonzero; left set if result zero (not forced set)
     if result & size.mask() != 0 { regs.sr.remove(StatusRegister::Z); }
     write_ea(ea, size, result, regs, bus)?;
-    Ok(8 + ec)
+    Ok(modify_cycles(ea, size, ec))
 }
 
 /// ADDX — add with extend: dst = dst + src + X
@@ -1475,12 +1585,12 @@ pub fn exec_addx(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus) 
     let mem_op = (op & 0x0008) != 0; // 0=Dn+Dn, 1=-(An)+-(An)
     let x      = if regs.sr.contains(StatusRegister::X) { 1u32 } else { 0 };
 
-    let (src, dst, cycles) = if mem_op {
+    let (src, dst) = if mem_op {
         let s = read_predec(rx, size, regs, bus)?;
         let d = read_predec(ry, size, regs, bus)?;
-        (s, d, 18u32)
+        (s, d)
     } else {
-        (regs.d[rx] & size.mask(), regs.d[ry] & size.mask(), 4)
+        (regs.d[rx] & size.mask(), regs.d[ry] & size.mask())
     };
 
     let result = src.wrapping_add(dst).wrapping_add(x);
@@ -1500,7 +1610,12 @@ pub fn exec_addx(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus) 
         let mask = size.mask();
         regs.d[ry] = (regs.d[ry] & !mask) | (result & mask);
     }
-    Ok(cycles)
+    Ok(match (mem_op, size) {
+        (true, Size::Long) => 30,
+        (true, _) => 18,
+        (false, Size::Long) => 8,
+        (false, _) => 4,
+    })
 }
 
 /// SUBX — subtract with extend: dst = dst - src - X
@@ -1510,12 +1625,12 @@ pub fn exec_subx(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus) 
     let mem_op = (op & 0x0008) != 0;
     let x      = if regs.sr.contains(StatusRegister::X) { 1u32 } else { 0 };
 
-    let (src, dst, cycles) = if mem_op {
+    let (src, dst) = if mem_op {
         let s = read_predec(rx, size, regs, bus)?;
         let d = read_predec(ry, size, regs, bus)?;
-        (s, d, 18u32)
+        (s, d)
     } else {
-        (regs.d[rx] & size.mask(), regs.d[ry] & size.mask(), 4)
+        (regs.d[rx] & size.mask(), regs.d[ry] & size.mask())
     };
 
     let result = dst.wrapping_sub(src).wrapping_sub(x);
@@ -1535,7 +1650,12 @@ pub fn exec_subx(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus) 
         let mask = size.mask();
         regs.d[ry] = (regs.d[ry] & !mask) | (result & mask);
     }
-    Ok(cycles)
+    Ok(match (mem_op, size) {
+        (true, Size::Long) => 30,
+        (true, _) => 18,
+        (false, Size::Long) => 8,
+        (false, _) => 4,
+    })
 }
 
 /// DIVS — signed 32/16 divide
@@ -1547,22 +1667,23 @@ pub fn exec_divs(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     let divisor = read_ea(ea, Size::Word, regs, bus)? as i16 as i32;
     if divisor == 0 {
         push_exception(regs, bus, 5)?; // divide-by-zero
-        return Ok(38);
+        return Ok(38 + ec);
     }
     let dividend = regs.d[dn] as i32;
-    let quotient  = dividend / divisor;
-    let remainder = dividend % divisor;
+    let quotient  = dividend.wrapping_div(divisor);
+    let remainder = dividend.wrapping_rem(divisor);
+    // The quotient of -2^31 / -1 wraps, but stays out of range.
     if quotient < -32768 || quotient > 32767 {
         // Overflow: V=1, C=0, N/Z/X unchanged
         regs.sr.insert(StatusRegister::V);
         regs.sr.remove(StatusRegister::C);
-        return Ok(158 + ec);
+        return Ok(divs_cycles(dividend, divisor) + ec);
     }
     regs.d[dn] = ((remainder as u32 & 0xFFFF) << 16) | (quotient as u32 & 0xFFFF);
     // Normal: V=0, C=0, N/Z from quotient word, X not affected
     regs.sr.remove(StatusRegister::V | StatusRegister::C);
     update_nz(&mut regs.sr, quotient as u32 & 0xFFFF, Size::Word);
-    Ok(158 + ec)
+    Ok(divs_cycles(dividend, divisor) + ec)
 }
 
 /// Push exception frame and jump to vector
@@ -1630,7 +1751,7 @@ pub fn exec_cmpm(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus) 
     let result = dst.wrapping_sub(src);
     update_flags_cmp(&mut regs.sr, src, dst, result, size);
 
-    Ok(12)
+    Ok(if size == Size::Long { 20 } else { 12 })
 }
 
 /// MOVEP — move peripheral: transfers bytes at alternating addresses
@@ -1736,4 +1857,24 @@ pub fn push_exception_with_fault(
     let vec_addr = vector * 4;
     regs.pc = bus.read_long(vec_addr)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn divide_timing_depends_on_the_operands() {
+        assert_eq!(divu_cycles(0x0001_0000, 1), 10); // overflow
+        assert_eq!(divu_cycles(0, 1), 136);   // all quotient bits 0
+        assert_eq!(divu_cycles(0xFFFF, 1), 106); // upper 15 bits 1
+        assert_eq!(divs_cycles(0x0001_0000, 1), 16);
+        assert_eq!(divs_cycles(-0x0001_0000, 1), 18);
+        assert_eq!(divs_cycles(0, 1), 150);
+        assert_eq!(divs_cycles(0, -1), 152);
+        assert_eq!(divs_cycles(-1, 1), 156);
+        // 0x8000 does not fit a signed word, but that only shows at the end.
+        assert_eq!(divs_cycles(0x8000, 1), 148);
+        assert_eq!(divs_cycles(i32::MIN, -1), 18);
+    }
 }

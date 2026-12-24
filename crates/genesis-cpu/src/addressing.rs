@@ -58,6 +58,8 @@ pub fn resolve_ea(
     regs: &mut Registers,
     bus: &mut impl Bus,
 ) -> Result<(ResolvedEa, u32)> {
+    // A long operand takes a second bus access.
+    let long = if size == Size::Long { 4 } else { 0 };
     match mode {
         // Dn
         0b000 => Ok((ResolvedEa::DataReg(reg as usize), 0)),
@@ -66,7 +68,7 @@ pub fn resolve_ea(
         0b001 => Ok((ResolvedEa::AddrReg(reg as usize), 0)),
 
         // (An)
-        0b010 => Ok((ResolvedEa::Memory(regs.read_an(reg as usize)), 4)),
+        0b010 => Ok((ResolvedEa::Memory(regs.read_an(reg as usize)), 4 + long)),
 
         // (An)+  — post-increment
         0b011 => {
@@ -74,7 +76,7 @@ pub fn resolve_ea(
             // SP increments by minimum 2 even for byte ops
             let inc = if size == Size::Byte && reg == 7 { 2 } else { size.bytes() };
             regs.write_an(reg as usize, addr.wrapping_add(inc));
-            Ok((ResolvedEa::Memory(addr), 4))
+            Ok((ResolvedEa::Memory(addr), 4 + long))
         }
 
         // -(An)  — pre-decrement
@@ -82,7 +84,7 @@ pub fn resolve_ea(
             let dec = if size == Size::Byte && reg == 7 { 2 } else { size.bytes() };
             let addr = regs.read_an(reg as usize).wrapping_sub(dec);
             regs.write_an(reg as usize, addr);
-            Ok((ResolvedEa::Memory(addr), 6))
+            Ok((ResolvedEa::Memory(addr), 6 + long))
         }
 
         // d16(An)
@@ -91,7 +93,7 @@ pub fn resolve_ea(
             regs.pc = regs.pc.wrapping_add(2);
             let disp = ext as i16 as i32;
             let addr = (regs.read_an(reg as usize) as i32).wrapping_add(disp) as u32;
-            Ok((ResolvedEa::Memory(addr), 8))
+            Ok((ResolvedEa::Memory(addr), 8 + long))
         }
 
         // d8(An, Xn)
@@ -113,7 +115,7 @@ pub fn resolve_ea(
             let addr = (regs.read_an(reg as usize) as i32)
                 .wrapping_add(xn_val)
                 .wrapping_add(disp) as u32;
-            Ok((ResolvedEa::Memory(addr), 10))
+            Ok((ResolvedEa::Memory(addr), 10 + long))
         }
 
         0b111 => match reg {
@@ -122,13 +124,13 @@ pub fn resolve_ea(
                 let ext = bus.read_word(regs.pc)?;
                 regs.pc = regs.pc.wrapping_add(2);
                 let addr = ext as i16 as i32 as u32;
-                Ok((ResolvedEa::Memory(addr), 8))
+                Ok((ResolvedEa::Memory(addr), 8 + long))
             }
             // (xxx).L
             0b001 => {
                 let addr = bus.read_long(regs.pc)?;
                 regs.pc = regs.pc.wrapping_add(4);
-                Ok((ResolvedEa::Memory(addr), 12))
+                Ok((ResolvedEa::Memory(addr), 12 + long))
             }
             // d16(PC)
             0b010 => {
@@ -137,7 +139,7 @@ pub fn resolve_ea(
                 regs.pc = regs.pc.wrapping_add(2);
                 let disp = ext as i16 as i32;
                 let addr = (base_pc as i32).wrapping_add(disp) as u32;
-                Ok((ResolvedEa::Memory(addr), 8))
+                Ok((ResolvedEa::Memory(addr), 8 + long))
             }
             // d8(PC, Xn)
             0b011 => {
@@ -155,7 +157,7 @@ pub fn resolve_ea(
                     else { (regs.d[xn_reg] as i16) as i32 }
                 };
                 let addr = (base_pc as i32).wrapping_add(xn_val).wrapping_add(disp) as u32;
-                Ok((ResolvedEa::Memory(addr), 10))
+                Ok((ResolvedEa::Memory(addr), 10 + long))
             }
             // #imm
             0b100 => {
@@ -176,11 +178,21 @@ pub fn resolve_ea(
                         l
                     }
                 };
-                Ok((ResolvedEa::Immediate(val), 4))
+                Ok((ResolvedEa::Immediate(val), 4 + long))
             }
             _ => Err(GenesisError::Cpu(format!("Invalid EA mode=7 reg={reg}"))),
         },
         _ => Err(GenesisError::Cpu(format!("Invalid EA mode={mode}"))),
+    }
+}
+
+/// Cycles LEA takes for a control addressing mode. PEA, JMP and JSR follow from
+/// it; none of them access the operand itself.
+pub fn lea_cycles(mode: u8, reg: u8) -> u32 {
+    match (mode, reg) {
+        (0b010, _) => 4,
+        (0b110, _) | (0b111, 0b001 | 0b011) => 12,
+        _ => 8,
     }
 }
 

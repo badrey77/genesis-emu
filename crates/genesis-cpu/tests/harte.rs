@@ -35,6 +35,8 @@ struct HarteTest {
     initial: HarteState,
     #[serde(rename = "final")]
     expected: HarteState,
+    /// Clock cycles taken.
+    length:  u32,
 }
 
 // ── Minimal flat bus ─────────────────────────────────────────────────────────
@@ -157,6 +159,31 @@ const BAD_FIXTURES: [&str; 3] = [
     "80ef [DIVU (d16, A7), D0] 5745",
 ];
 
+/// Cases whose cycle count is not checked. The fixtures were recorded from
+/// another emulator, and differ from published 68000 timings in two places.
+fn cycles_not_comparable(t: &HarteTest, cycles: u32) -> bool {
+    let op = t.initial.prefetch[0];
+    // ADDQ.L/SUBQ.L to An takes 8; the fixtures say 6.
+    let addq_long_an = op & 0xF0F8 == 0x5088 && cycles == 8 && t.length == 6;
+    // DIVS notices that a quotient of 17 bits or less does not fit only after
+    // the whole division; the fixtures end it as early as a larger one.
+    let divs_late_overflow = op & 0xF1C0 == 0x81C0 && t.expected.sr & 2 != 0 && cycles > t.length + 100;
+    // Jumps to an odd address are checked, faulting data accesses are not.
+    let jump = op >> 12 == 6 || op & 0xF0F8 == 0x50C8 || op & 0xFF80 == 0x4E80
+        || matches!(op, 0x4E73 | 0x4E75 | 0x4E77);
+    addq_long_an || divs_late_overflow || (!jump && takes_address_error(t))
+}
+
+/// True if the test ends in the address error handler (vector 3). How long it
+/// takes to get there is not modelled exactly for data accesses.
+fn takes_address_error(t: &HarteTest) -> bool {
+    let vector: Vec<u32> = (12..16)
+        .filter_map(|a| t.initial.ram.iter().find(|r| r.0 == a))
+        .map(|r| r.1 as u32)
+        .collect();
+    vector.len() == 4 && vector.iter().fold(0, |v, b| v << 8 | b) == t.expected.pc
+}
+
 fn run_file(path: &PathBuf) -> RunResult {
     let tests = load_json_gz(path);
     let mut res = RunResult { passed: 0, failed: 0, errored: 0, log: Vec::new() };
@@ -171,8 +198,11 @@ fn run_file(path: &PathBuf) -> RunResult {
                     res.log.push(format!("ERR  [{}]: {e}", t.name));
                 }
             }
-            Ok(_) => {
-                let mismatches = diff_state(&cpu, &bus, &t.expected);
+            Ok(cycles) => {
+                let mut mismatches = diff_state(&cpu, &bus, &t.expected);
+                if cycles != t.length && !cycles_not_comparable(t, cycles) {
+                    mismatches.push(format!("  cycles: got {cycles}  exp {}", t.length));
+                }
                 if mismatches.is_empty() {
                     res.passed += 1;
                 } else {

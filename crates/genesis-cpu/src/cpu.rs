@@ -111,7 +111,8 @@ impl Cpu {
             let ir = self.current_ir;
             self.regs.pc = bad_pc.wrapping_sub(4);
             push_exception_with_fault(&mut self.regs, bus, 3, bad_pc, ir, FaultType::InstructionFetch)?;
-            cycles += 50;
+            // The jump did not get to refill the prefetch queue (8 cycles).
+            cycles += 42;
         }
 
         self.cycles += cycles as u64;
