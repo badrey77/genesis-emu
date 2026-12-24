@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
+use std::sync::LazyLock;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -27,6 +28,9 @@ const MOD_DEPTH: f64 = 4.0;
 
 /// Detune in cents for DT values 0-7 (4-7 mirror 0-3 with opposite sign).
 const DETUNE_CENTS: [f64; 8] = [0.0, 3.0, 6.0, 12.0, 0.0, -3.0, -6.0, -12.0];
+
+/// Frequency ratio for each DT value.
+static DETUNE_RATIO: LazyLock<[f64; 8]> = LazyLock::new(|| DETUNE_CENTS.map(|c| (c / 1200.0).exp2()));
 
 /// Chip samples per LFO step for each rate setting; 128 steps make one cycle.
 /// (The manual lists frequencies for an 8 MHz chip; the Genesis runs at 7.67 MHz.)
@@ -58,8 +62,15 @@ fn eg_rate(rate5: u8, key_scale: u8) -> u8 {
 fn eg_step(rate6: u8) -> f64 {
     if rate6 < 2 { return 0.0; }
     let r = rate6.min(60) as i32;
-    (4 + (r & 3)) as f64 / 8.0 * 2.0f64.powi((r >> 2) - 11)
+    // The power of two is written straight into the exponent; powi is slow.
+    let octave = f64::from_bits(((1023 + (r >> 2) - 11) as u64) << 52);
+    (4 + (r & 3)) as f64 / 8.0 * octave
 }
+
+/// Fractional part of a non-negative number. Without SSE4.1, `f64::fract` is a
+/// function call.
+#[inline(always)]
+fn fraction(x: f64) -> f64 { x - x as i64 as f64 }
 
 // ─── Frequency ───────────────────────────────────────────────────────────────
 
@@ -101,6 +112,29 @@ struct Operator {
     eg:     Eg,
     ssg_flip: bool, // SSG-EG alternation currently inverts the output
     output: f64,    // last sample  (used for feedback reads)
+
+    #[serde(skip)]
+    amp: AmpCache,
+}
+
+/// The last attenuation converted to an amplitude. It repeats while a note is
+/// held at a constant level.
+#[derive(Clone)]
+struct AmpCache { atten: f64, amp: f64 }
+
+impl Default for AmpCache {
+    fn default() -> Self { AmpCache { atten: ENV_MAX, amp: 0.0 } }
+}
+
+impl AmpCache {
+    #[inline(always)]
+    fn get(&mut self, atten: f64) -> f64 {
+        if atten != self.atten {
+            let amp = if atten >= ENV_MAX { 0.0 } else { (-atten / ENV_PER_OCTAVE).exp2() };
+            *self = AmpCache { atten, amp };
+        }
+        self.amp
+    }
 }
 
 impl Operator {
@@ -111,6 +145,7 @@ impl Operator {
             sustain_level: 15, release_rate: 0, rate_scaling: 0,
             am_enable: false, ssg: 0, ssg_flip: false,
             keyed: false, phase: 0.0, env: ENV_MAX, eg: Eg::Off, output: 0.0,
+            amp: AmpCache::default(),
         }
     }
 
@@ -193,6 +228,12 @@ impl Operator {
     /// `key_code` — 5-bit pitch code used for envelope key scaling.
     /// `am`       — LFO tremolo attenuation, used if enabled for this operator.
     fn clock(&mut self, base_inc: f64, mod_in: f64, key_code: u8, am: f64, host_rate: f64) -> f64 {
+        if self.eg == Eg::Off {
+            // Silent until the next key-on, which also restarts the phase.
+            self.output = 0.0;
+            return 0.0;
+        }
+
         // ── Envelope ────────────────────────────────────────────────────────
         let ticks = EG_RATE / host_rate;
         let ks = key_code >> (3 - self.rate_scaling);
@@ -228,16 +269,15 @@ impl Operator {
 
         // ── Phase ───────────────────────────────────────────────────────────
         let mult = if self.mult == 0 { 0.5 } else { self.mult as f64 };
-        let dt   = (DETUNE_CENTS[self.detune as usize] / 1200.0).exp2();
-        let inc  = base_inc * mult * dt;
+        let inc  = base_inc * mult * DETUNE_RATIO[self.detune as usize];
 
-        self.phase = (self.phase + inc).fract();
+        self.phase = fraction(self.phase + inc);
 
         // ── Output ──────────────────────────────────────────────────────────
         let am    = if self.am_enable { am } else { 0.0 };
         let atten = self.level() + self.total_level as f64 * 8.0 + am;
-        let amp   = if atten >= ENV_MAX { 0.0 } else { (-atten / ENV_PER_OCTAVE).exp2() };
-        self.output = ((self.phase + mod_in) * TAU).sin() * amp;
+        let amp   = self.amp.get(atten);
+        self.output = if amp == 0.0 { 0.0 } else { ((self.phase + mod_in) * TAU).sin() * amp };
         self.output
     }
 }
@@ -276,6 +316,10 @@ impl Channel {
     /// `op_freqs` — (F-number, block) for OP1-OP3 in channel 3 special mode.
     /// `lfo`      — LFO position in cycles [0, 1), or None when it is disabled.
     fn sample(&mut self, op_freqs: Option<&[(u16, u8); 3]>, lfo: Option<f64>, host_rate: f64) -> f64 {
+        if self.ops.iter().all(|op| op.eg == Eg::Off) {
+            self.fb_buf = [0.0, self.fb_buf[0]];
+            return 0.0;
+        }
         let fm = MOD_DEPTH;
         let mut pitch = [(self.f_number, self.block); 4];
         if let Some(f) = op_freqs { pitch[..3].copy_from_slice(f); }
@@ -841,6 +885,84 @@ mod tests {
 
     const HZ: f64 = 44100.0;
 
+    /// The operator as first written, without shortcuts. Silence may come out
+    /// as -0.0, which sounds the same.
+    fn plain_clock(op: &mut Operator, base_inc: f64, mod_in: f64, key_code: u8, am: f64) -> f64 {
+        fn step(rate6: u8) -> f64 {
+            if rate6 < 2 { return 0.0; }
+            let r = rate6.min(60) as i32;
+            (4 + (r & 3)) as f64 / 8.0 * 2.0f64.powi((r >> 2) - 11)
+        }
+        let ticks = EG_RATE / HZ;
+        let ks = key_code >> (3 - op.rate_scaling);
+        let sl = if op.sustain_level == 15 { 31.0 } else { op.sustain_level as f64 } * 32.0;
+        let fall = |op: &Operator, rate6: u8| {
+            let step = step(rate6) * ticks;
+            if !op.ssg_enabled() { step } else if op.env < SSG_LIMIT { step * 4.0 } else { 0.0 }
+        };
+        match op.eg {
+            Eg::Off => {}
+            Eg::Attack => {
+                let rate = eg_rate(op.attack_rate, ks);
+                op.env = if rate >= 62 { 0.0 } else { (op.env + 1.0) * (-step(rate) / 16.0 * ticks).exp() - 1.0 };
+                if op.env <= 0.0 { op.env = 0.0; op.eg = Eg::Decay; }
+            }
+            Eg::Decay => {
+                op.env += fall(op, eg_rate(op.decay_rate, ks));
+                if op.env >= sl { op.eg = Eg::Sustain; }
+            }
+            Eg::Sustain => op.env = (op.env + fall(op, eg_rate(op.sustain_rate, ks))).min(ENV_MAX),
+            Eg::Release => {
+                op.env += fall(op, eg_rate(op.release_rate * 2 + 1, ks));
+                let end = if op.ssg_enabled() { SSG_LIMIT } else { ENV_MAX };
+                if op.env >= end { op.env = ENV_MAX; op.eg = Eg::Off; }
+            }
+        }
+        op.end_ssg_cycle(eg_rate(op.attack_rate, ks));
+        let mult = if op.mult == 0 { 0.5 } else { op.mult as f64 };
+        op.phase = (op.phase + base_inc * mult * (DETUNE_CENTS[op.detune as usize] / 1200.0).exp2()).fract();
+        let atten = op.level() + op.total_level as f64 * 8.0 + if op.am_enable { am } else { 0.0 };
+        let amp = if atten >= ENV_MAX { 0.0 } else { (-atten / ENV_PER_OCTAVE).exp2() };
+        op.output = ((op.phase + mod_in) * TAU).sin() * amp;
+        op.output
+    }
+
+    #[test]
+    fn operator_shortcuts_do_not_change_the_output() {
+        let mut seed = 1u64;
+        let mut rand = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut silent = 0;
+        for case in 0..600 {
+            let mut op = Operator::new();
+            op.mult = rand(16) as u8;
+            op.detune = rand(8) as u8;
+            op.total_level = [0, 20, 127][rand(3) as usize];
+            op.attack_rate = [31, rand(32) as u8][rand(2) as usize];
+            op.decay_rate = rand(32) as u8;
+            op.sustain_rate = rand(32) as u8;
+            op.sustain_level = rand(16) as u8;
+            op.release_rate = 8 + rand(8) as u8;
+            op.rate_scaling = rand(4) as u8;
+            op.am_enable = rand(2) == 0;
+            op.ssg = rand(16) as u8;
+            let mut plain = op.clone();
+            let (inc, kc) = (rand(1000) as f64 / 20_000.0, rand(32) as u8);
+            for n in 0..4000 {
+                // Keyed from the start, released, then keyed again.
+                if n == 0 || n == 3500 { op.key_on(); plain.key_on(); }
+                if n == 2000 { op.key_off(); plain.key_off(); }
+                let (mod_in, am) = (rand(2000) as f64 / 250.0 - 4.0, (n / 100) as f64);
+                let (got, want) = (op.clock(inc, mod_in, kc, am, HZ), plain_clock(&mut plain, inc, mod_in, kc, am));
+                assert!(got == want, "case {case} sample {n}: {got:e}, expected {want:e}");
+                silent += (op.eg == Eg::Off) as u32;
+            }
+        }
+        assert!(silent > 1000);
+    }
+
     /// Mute OP2-OP4 of a `make_tone` chip, leaving a pure sine.
     fn lone_op1(ym: &mut Ym2612) {
         for off in [4, 8, 12] { ym.write(0, 0x40 + off, 0x7F); }
@@ -1008,6 +1130,7 @@ mod tests {
     fn channel_3_special_mode_gives_each_operator_its_own_pitch() {
         let mut ym = Ym2612::new();
         for slot in 0..4 { ym.write(0, 0x32 + slot * 4, 1); }
+        ym.write(0, 0x28, 0xF2); // silent operators do not advance
         // (high register, low register, block)
         for (hi, lo, block) in [(0xA6, 0xA2, 1), (0xAD, 0xA9, 2), (0xAE, 0xAA, 3), (0xAC, 0xA8, 4)] {
             ym.write(0, hi, block << 3 | 4);
