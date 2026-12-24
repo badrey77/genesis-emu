@@ -614,16 +614,23 @@ dependencies = [
 name = "genesis-emu"
 version = "0.1.0"
 dependencies = [
+ "genesis-audio",
+ "genesis-machine",
+ "pixels",
+ "winit",
+]
+
+[[package]]
+name = "genesis-machine"
+version = "0.1.0"
+dependencies = [
  "bincode",
  "genesis-audio",
  "genesis-core",
  "genesis-cpu",
- "genesis-disasm",
  "genesis-vdp",
- "pixels",
  "serde",
  "thiserror",
- "winit",
 ]
 
 [[package]]

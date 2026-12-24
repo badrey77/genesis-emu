@@ -33,14 +33,9 @@
 //!   P               → Pause
 //!   N               → Advance one frame while paused (repeats while held)
 
-mod diag;
-mod emulator;
 mod frontend;
-mod output;
-mod rewind;
 mod slots;
 mod speed;
-mod state;
 
 use std::collections::HashSet;
 use std::time::Instant;
@@ -54,9 +49,8 @@ use winit::{
     window::WindowBuilder,
 };
 
-use emulator::{Emulator, JoyInput};
+use genesis_machine::{output::save_wav, Emulator, JoyInput};
 use frontend::Frontend;
-use output::save_wav;
 
 fn set_bit(byte: &mut u8, bit: u8, pressed: bool) {
     if pressed { *byte &= !(1 << bit); }

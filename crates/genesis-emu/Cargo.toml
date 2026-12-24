@@ -8,13 +8,7 @@ name = "genesis"
 path = "src/main.rs"
 
 [dependencies]
-genesis-core  = { path = "../genesis-core" }
-genesis-cpu   = { path = "../genesis-cpu" }
-genesis-vdp   = { path = "../genesis-vdp" }
+genesis-machine = { path = "../genesis-machine" }
 genesis-audio = { path = "../genesis-audio" }
-genesis-disasm = { path = "../genesis-disasm" }
-thiserror = { workspace = true }
-serde = { workspace = true }
-bincode = "1.3"
 pixels = "0.13"
 winit = "0.28"

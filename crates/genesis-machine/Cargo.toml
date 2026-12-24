@@ -1,0 +1,13 @@
+[package]
+name = "genesis-machine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+genesis-core  = { path = "../genesis-core" }
+genesis-cpu   = { path = "../genesis-cpu" }
+genesis-vdp   = { path = "../genesis-vdp" }
+genesis-audio = { path = "../genesis-audio" }
+thiserror = { workspace = true }
+serde = { workspace = true }
+bincode = "1.3"

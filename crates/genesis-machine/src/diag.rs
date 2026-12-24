@@ -46,7 +46,7 @@ fn raw_tile_debug_colour(idx: u8) -> [u8; 4] {
 }
 
 impl Emulator {
-    pub(crate) fn maybe_dump_diagnostics(&mut self) {
+    pub fn maybe_dump_diagnostics(&mut self) {
         if !self.diag_dump {
             return;
         }
@@ -58,7 +58,7 @@ impl Emulator {
         }
     }
 
-    pub(crate) fn dump_vdp_diagnostics(&mut self) {
+    pub fn dump_vdp_diagnostics(&mut self) {
         if let Err(e) = fs::create_dir_all("diag") {
             eprintln!("[DIAG] failed to create diag directory: {e}");
             return;
@@ -94,7 +94,7 @@ impl Emulator {
         eprintln!("[DIAG] dumped VDP diagnostics: {prefix}_*.png");
     }
 
-    pub(crate) fn nametable_entry_pixel_rgba(&self, entry: u16, pixel_x: u8, pixel_y: u8) -> [u8; 4] {
+    pub fn nametable_entry_pixel_rgba(&self, entry: u16, pixel_x: u8, pixel_y: u8) -> [u8; 4] {
         let priority = (entry >> 15) & 1;
         let palette  = ((entry >> 13) & 3) as usize;
         let vflip    = (entry >> 12) & 1 != 0;
@@ -121,7 +121,7 @@ impl Emulator {
         rgba
     }
 
-    pub(crate) fn save_bg_plane_png(&self, path: &str, nt_base: u32, cells_w: u32, cells_h: u32) {
+    pub fn save_bg_plane_png(&self, path: &str, nt_base: u32, cells_w: u32, cells_h: u32) {
         let w = cells_w * 8;
         let h = cells_h * 8;
 
@@ -154,7 +154,7 @@ impl Emulator {
         save_png_from_rgba_fb(path, &img, w, h);
     }
 
-    pub(crate) fn save_raw_tile_atlas_png(&self, path: &str) {
+    pub fn save_raw_tile_atlas_png(&self, path: &str) {
         // Genesis VRAM has 64 KiB. Each 4bpp tile is 32 bytes.
         // 65536 / 32 = 2048 tiles.
         let tiles = 2048u32;
@@ -189,7 +189,7 @@ impl Emulator {
         save_png_from_rgba_fb(path, &img, w, h);
     }
 
-    pub(crate) fn save_sprite_table_png(&self, path: &str) {
+    pub fn save_sprite_table_png(&self, path: &str) {
         let sprite_base = self.bus.vdp.regs.sprite_base() as u16;
 
         let cols = 10u32;

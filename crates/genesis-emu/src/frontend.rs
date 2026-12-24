@@ -4,8 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::emulator::Emulator;
-use crate::rewind::RewindBuffer;
+use genesis_machine::{rewind::RewindBuffer, Emulator};
 use crate::slots::{read_slot, slot_path, write_slot, SLOT_COUNT};
 use crate::speed::{run_within, Action, Pacer, Speed, SNAPSHOT_INTERVAL};
 

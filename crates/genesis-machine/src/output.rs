@@ -2,7 +2,7 @@
 
 // ── Minimal PNG encoder (no external deps) ─────────────────────────────────────
 
-pub(crate) fn png_crc32(data: &[u8]) -> u32 {
+pub fn png_crc32(data: &[u8]) -> u32 {
     static mut TABLE: [u32; 256] = [0u32; 256];
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INIT.get_or_init(|| unsafe {
@@ -17,7 +17,7 @@ pub(crate) fn png_crc32(data: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-pub(crate) fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+pub fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(tag);
     out.extend_from_slice(data);
@@ -27,7 +27,7 @@ pub(crate) fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&png_crc32(&crc_buf).to_be_bytes());
 }
 
-pub(crate) fn save_png_from_rgba_fb(path: &str, fb: &[u8], w: u32, h: u32) {
+pub fn save_png_from_rgba_fb(path: &str, fb: &[u8], w: u32, h: u32) {
     // Build filtered rows (filter=0, RGB triples)
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for row in 0..h as usize {
@@ -78,7 +78,7 @@ pub(crate) fn save_png_from_rgba_fb(path: &str, fb: &[u8], w: u32, h: u32) {
     }
 }
 
-pub(crate) fn save_wav(path: &str, samples: &[i16], rate: u32) -> std::io::Result<()> {
+pub fn save_wav(path: &str, samples: &[i16], rate: u32) -> std::io::Result<()> {
     let data_len = samples.len() as u32 * 2;
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend_from_slice(b"RIFF");

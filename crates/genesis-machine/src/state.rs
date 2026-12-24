@@ -43,7 +43,7 @@ fn codec() -> impl Options {
 
 impl Emulator {
     /// Serialize the machine. Call between frames.
-    pub(crate) fn save_state(&self) -> Vec<u8> {
+    pub fn save_state(&self) -> Vec<u8> {
         // Naming every field makes adding one a compile error here, forcing a
         // decision on whether it belongs in save states.
         let Emulator {
@@ -72,7 +72,7 @@ impl Emulator {
     ///
     /// The framebuffer keeps its current pixels until the next frame is drawn,
     /// or longer for lines the VDP does not draw (display off, interlace).
-    pub(crate) fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() < HEADER_LEN || &data[..8] != MAGIC {
             return Err("not a save state".into());
         }

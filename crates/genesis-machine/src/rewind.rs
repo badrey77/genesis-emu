@@ -21,7 +21,7 @@ const ENTRY_OVERHEAD: usize = 2 * std::mem::size_of::<Box<[u8]>>() + 16;
 /// describe than to copy.
 const MIN_GAP: usize = 4;
 
-pub(crate) struct RewindBuffer {
+pub struct RewindBuffer {
     newest: Option<Vec<u8>>,
     /// Oldest first.
     deltas: VecDeque<Box<[u8]>>,
@@ -32,7 +32,7 @@ pub(crate) struct RewindBuffer {
 
 impl RewindBuffer {
     /// `budget` limits the memory held by all stored snapshots, in bytes.
-    pub(crate) fn new(budget: usize) -> Self {
+    pub fn new(budget: usize) -> Self {
         RewindBuffer {
             newest: None,
             deltas: VecDeque::new(),
@@ -43,18 +43,18 @@ impl RewindBuffer {
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.deltas.len() + usize::from(self.newest.is_some())
     }
 
     /// Bytes charged against the budget.
-    pub(crate) fn memory(&self) -> usize {
+    pub fn memory(&self) -> usize {
         self.newest.as_ref().map_or(0, Vec::capacity)
             + self.delta_bytes
             + self.deltas.len() * ENTRY_OVERHEAD
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.newest = None;
         self.deltas.clear();
         self.delta_bytes = 0;
@@ -62,7 +62,7 @@ impl RewindBuffer {
 
     /// Add a snapshot, evicting the oldest ones to stay within the budget.
     /// A snapshot that cannot fit at all empties the buffer.
-    pub(crate) fn push(&mut self, mut snapshot: Vec<u8>) {
+    pub fn push(&mut self, mut snapshot: Vec<u8>) {
         snapshot.shrink_to_fit();
         if snapshot.capacity() > self.budget {
             self.clear();
@@ -82,7 +82,7 @@ impl RewindBuffer {
     }
 
     /// Remove and return the newest snapshot.
-    pub(crate) fn pop(&mut self) -> Option<Vec<u8>> {
+    pub fn pop(&mut self) -> Option<Vec<u8>> {
         let snapshot = self.newest.take()?;
         if let Some(delta) = self.deltas.pop_back() {
             self.delta_bytes -= delta.len();
@@ -92,7 +92,7 @@ impl RewindBuffer {
     }
 
     /// Like `pop`, but the oldest snapshot stays, so rewinding stops there.
-    pub(crate) fn step_back(&mut self) -> Option<Vec<u8>> {
+    pub fn step_back(&mut self) -> Option<Vec<u8>> {
         if self.deltas.is_empty() { self.newest.clone() } else { self.pop() }
     }
 }

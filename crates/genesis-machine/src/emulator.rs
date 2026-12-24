@@ -11,42 +11,42 @@ use crate::output::save_png_from_rgba_fb;
 
 // ── Input state ────────────────────────────────────────────────────────────────
 
-pub(crate) struct JoyInput {
-    pub(crate) buttons:  u8,  // active-low: bit0=Up,1=Down,2=Left,3=Right,4=B,5=C,6=A,7=Start
-    pub(crate) buttons6: u8,  // active-low extras: bit0=Z,1=Y,2=X,3=Mode
+pub struct JoyInput {
+    pub buttons:  u8,  // active-low: bit0=Up,1=Down,2=Left,3=Right,4=B,5=C,6=A,7=Start
+    pub buttons6: u8,  // active-low extras: bit0=Z,1=Y,2=X,3=Mode
 }
 
 impl JoyInput {
-    pub(crate) fn new() -> Self { JoyInput { buttons: 0xFF, buttons6: 0xFF } }
+    pub fn new() -> Self { JoyInput { buttons: 0xFF, buttons6: 0xFF } }
 }
 
 // ── Emulator state ─────────────────────────────────────────────────────────────
 
-pub(crate) struct Emulator {
-    pub(crate) cpu:   Cpu,
-    pub(crate) bus:   SystemBus,
-    pub(crate) audio: Box<dyn AudioOut>,
-    pub(crate) p1:    JoyInput,
-    pub(crate) p2:    JoyInput,
-    pub(crate) debug: bool,
+pub struct Emulator {
+    pub cpu:   Cpu,
+    pub bus:   SystemBus,
+    pub audio: Box<dyn AudioOut>,
+    pub p1:    JoyInput,
+    pub p2:    JoyInput,
+    pub debug: bool,
     /// 68K cycles run past the end of the previous scanline.
-    pub(crate) line_overrun: u32,
-    pub(crate) frame_count:     u64,
-    pub(crate) sram_path: Option<String>,
+    pub line_overrun: u32,
+    pub frame_count:     u64,
+    pub sram_path: Option<String>,
     // Z80 fractional-cycle accumulator.
     // Exact ratio: Z80_clk / 68K_clk = (master/15) / (master/7) = 7/15.
     // Stored in units of 1/15 68K cycles to avoid floating-point.
-    pub(crate) z80_debt: u32,
+    pub z80_debt: u32,
 
-    pub(crate) diag_dump: bool,
-    pub(crate) diag_next_dump: Instant,
-    pub(crate) diag_seq: u64,
+    pub diag_dump: bool,
+    pub diag_next_dump: Instant,
+    pub diag_seq: u64,
 
     /// Captured audio when `--wav` is given in trace mode.
-    pub(crate) wav: Option<Vec<i16>>,
+    pub wav: Option<Vec<i16>>,
 
     /// When false, generated audio is discarded instead of played.
-    pub(crate) audio_enabled: bool,
+    pub audio_enabled: bool,
 }
 
 impl Drop for Emulator {
@@ -58,7 +58,7 @@ impl Drop for Emulator {
 }
 
 impl Emulator {
-    pub(crate) fn new(
+    pub fn new(
         rom_bytes: &[u8],
         sram_path: Option<String>,
         audio: Box<dyn AudioOut>,
@@ -85,7 +85,7 @@ impl Emulator {
     }
 
     /// Real-time length of one frame at normal speed.
-    pub(crate) fn frame_duration(&self) -> Duration {
+    pub fn frame_duration(&self) -> Duration {
         let vdp = &self.bus.vdp;
         let clocks = (MASTER_CLOCKS_PER_LINE * vdp.total_lines()) as u64;
         Duration::from_nanos(clocks * 1_000_000_000 / vdp.master_clock() as u64)
@@ -93,7 +93,7 @@ impl Emulator {
 
     /// Override the console region chosen from the ROM header: "J", "U" or "E"
     /// (PAL), in either case. Call before the first frame.
-    pub(crate) fn force_region(&mut self, code: &str) -> Result<(), String> {
+    pub fn force_region(&mut self, code: &str) -> Result<(), String> {
         let region = match code.to_ascii_uppercase().as_str() {
             "J" => ConsoleRegion::Japan,
             "U" => ConsoleRegion::Usa,
@@ -105,7 +105,7 @@ impl Emulator {
     }
 
     /// Run one full frame. Returns true if V-blank fired.
-    pub(crate) fn run_frame(&mut self) -> bool {
+    pub fn run_frame(&mut self) -> bool {
         self.bus.joypad1.buttons  = self.p1.buttons;
         self.bus.joypad1.buttons6 = self.p1.buttons6;
         self.bus.joypad2.buttons  = self.p2.buttons;
@@ -188,7 +188,7 @@ impl Emulator {
         vblank_fired
     }
 
-    pub(crate) fn print_debug(&self) {
+    pub fn print_debug(&self) {
         let r = &self.cpu.regs;
         println!("--- Frame {} ---", self.frame_count);
         println!("  PC={:06X}  D0={:08X}  D1={:08X}  A0={:08X}",
@@ -198,7 +198,7 @@ impl Emulator {
             self.bus.vdp.regs.display_enabled());
     }
 
-    pub(crate) fn save_screenshot(&self, path: &str) {
+    pub fn save_screenshot(&self, path: &str) {
         let w = self.bus.vdp.screen_width() as usize;
         let h = self.bus.vdp.screen_height() as usize;
         let fb = &self.bus.vdp.framebuffer;
@@ -216,13 +216,13 @@ impl Emulator {
         }
     }
 
-    pub(crate) fn save_png(&self, path: &str) {
+    pub fn save_png(&self, path: &str) {
         let w = self.bus.vdp.screen_width() as u32;
         let h = self.bus.vdp.screen_height() as u32;
         save_png_from_rgba_fb(path, &self.bus.vdp.framebuffer, w, h);
     }
 
-    pub(crate) fn save_bmp(&self, path: &str) {
+    pub fn save_bmp(&self, path: &str) {
         let w = self.bus.vdp.screen_width() as u32;
         let h = self.bus.vdp.screen_height() as u32;
         let fb = &self.bus.vdp.framebuffer;
