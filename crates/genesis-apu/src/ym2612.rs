@@ -5,6 +5,7 @@
 //! Register writes arrive as (part: 0|1, addr, data); part 0 → CH 1-3,
 //! part 1 → CH 4-6.
 
+use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -43,7 +44,7 @@ const SSG_LIMIT: f64 = 512.0;
 
 // ─── Envelope generator ───────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Eg { Off, Attack, Decay, Sustain, Release }
 
 /// Effective 6-bit envelope rate for a 5-bit register rate plus key scaling.
@@ -78,7 +79,7 @@ fn key_code(f: u16, block: u8) -> u8 {
 
 // ─── Operator ────────────────────────────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Operator {
     // Parameters (written via registers)
     mult:          u8,  // 0-15 (0 ⟶ ×0.5, 1-15 ⟶ ×1..15)
@@ -243,7 +244,7 @@ impl Operator {
 
 // ─── Channel ─────────────────────────────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Channel {
     f_number:  u16,   // 11-bit frequency number
     block:     u8,    // 0-7  (octave)
@@ -376,6 +377,7 @@ impl Channel {
 
 // ─── YM2612 ──────────────────────────────────────────────────────────────────
 
+#[derive(Serialize, Deserialize)]
 pub struct Ym2612 {
     channels: [Channel; 6],
     addr:     [u8; 2],       // address latch for parts 0 / 1
@@ -564,7 +566,7 @@ impl Default for Ym2612 {
 
 /// Timer A/B, clocked by the Z80 as it runs so that drivers polling the status
 /// port see overflows at the right moment.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Timers {
     period_a: u16, // 10-bit
     period_b: u8,

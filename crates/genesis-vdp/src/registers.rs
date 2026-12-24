@@ -1,6 +1,7 @@
 //! VDP register file and control port state machine.
 
 use bitflags::bitflags;
+use serde::{Deserialize, Serialize};
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,7 +82,7 @@ impl ScrollSize {
 }
 
 /// The 32 VDP registers
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VdpRegisters {
     pub raw: [u8; 32],
 }
