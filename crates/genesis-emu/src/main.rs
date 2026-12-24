@@ -1,6 +1,7 @@
 //! Genesis emulator — main entry point.
 //!
 //! Usage: genesis <rom.bin> [--scale N] [--debug]
+//!        genesis <rom.bin> --trace FRAMES [--wav out.wav]   (headless)
 //!
 //! Controls (Player 1):
 //!   Arrow keys      → D-pad
@@ -101,6 +102,25 @@ fn save_png_from_rgba_fb(path: &str, fb: &[u8], w: u32, h: u32) {
     }
 }
 
+fn save_wav(path: &str, samples: &[i16], rate: u32) -> std::io::Result<()> {
+    let data_len = samples.len() as u32 * 2;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples { out.extend_from_slice(&s.to_le_bytes()); }
+    std::fs::write(path, out)
+}
+
 use pixels::{Pixels, SurfaceTexture};
 use winit::{
     dpi::LogicalSize,
@@ -178,6 +198,8 @@ struct Emulator {
     p2:    JoyInput,
     debug: bool,
     cycles_per_line: u32,
+    /// 68K cycles run past the end of the previous scanline.
+    line_overrun: u32,
     frame_count:     u64,
     sram_path: Option<String>,
     // Z80 fractional-cycle accumulator.
@@ -188,6 +210,9 @@ struct Emulator {
     diag_dump: bool,
     diag_next_dump: Instant,
     diag_seq: u64,
+
+    /// Captured audio when `--wav` is given in trace mode.
+    wav: Option<Vec<i16>>,
 }
 
 impl Drop for Emulator {
@@ -209,17 +234,19 @@ impl Emulator {
         if let Some(ref path) = sram_path {
             bus.load_sram(path);
         }
+        bus.apu.set_sample_rate(audio.sample_rate());
         let cpu = Cpu::new(&mut bus).map_err(|e| e.to_string())?;
         let cycles_per_line = 488;
         Ok(Emulator {
             cpu, bus, audio,
             p1: JoyInput::new(), p2: JoyInput::new(),
             debug: false,
-            cycles_per_line, frame_count: 0, sram_path,
+            cycles_per_line, line_overrun: 0, frame_count: 0, sram_path,
             z80_debt: 0,
             diag_dump: false,
             diag_next_dump: Instant::now(),
             diag_seq: 0,
+            wav: None,
         })
     }
 
@@ -237,6 +264,9 @@ impl Emulator {
             // 1. Advance VDP first so the CPU sees current-scanline status when it runs.
             //    Previously the CPU ran before step_scanline(), meaning it always read
             //    the V_BLANK flag one scanline late — breaking every vblank polling loop.
+            // The Z80 gets its VBlank interrupt for exactly one line, whether or
+            // not the 68K's is enabled.
+            self.bus.apu.set_int(self.bus.vdp.scanline == self.bus.vdp.regs.screen_height());
             let (v_int, h_int) = self.bus.vdp.step_scanline();
 
             // 2. Deliver interrupts before the CPU executes this line's instructions.
@@ -258,7 +288,7 @@ impl Emulator {
             }
 
             // 3. Run 68K CPU for this scanline's worth of cycles.
-            let mut line_cycles = 0u32;
+            let mut line_cycles = self.line_overrun;
             while line_cycles < self.cycles_per_line {
                 // DMA stall: CPU is frozen while a DMA transfer is in progress
                 if self.bus.dma_cycles_remaining > 0 {
@@ -281,26 +311,22 @@ impl Emulator {
                 }
             }
 
-            // 4. Run Z80 proportional to actual 68K cycles consumed this line.
+            self.line_overrun = line_cycles.saturating_sub(self.cycles_per_line);
+
+            // 4. Run the Z80 and sound chips for the same line.
             //    Ratio: Z80_clk/68K_clk = 7/15. Fractional remainder carried
             //    forward in z80_debt so timing is exact across scanlines.
-            self.z80_debt += line_cycles * 7;
+            self.z80_debt += self.cycles_per_line * 7;
             let z80_cycles = self.z80_debt / 15;
-            self.z80_debt  = self.z80_debt % 15;
+            self.z80_debt %= 15;
             self.bus.apu.run(z80_cycles);
             self.bus.joypad1.tick(z80_cycles);
             self.bus.joypad2.tick(z80_cycles);
-
-            // 5. If the Z80 changed its bank register, refresh the window from
-            //    68K ROM/RAM so the Z80 sees correct data on its next access.
-            if self.bus.apu.z80.bus.bank_changed {
-                self.bus.refresh_z80_bank();
-            }
         }
 
-        // Generate and push one frame of PSG + YM2612 stereo audio.
-        let stereo = self.bus.apu.generate_audio_frame(self.audio.sample_rate());
+        let stereo = self.bus.apu.take_audio();
         self.audio.push_samples(&stereo);
+        if let Some(wav) = &mut self.wav { wav.extend_from_slice(&stereo); }
 
         vblank_fired
     }
@@ -684,6 +710,8 @@ fn main() {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(10);
         println!("Running {frames} frames in headless trace mode...");
+        let wav_path = args.iter().position(|a| a == "--wav").and_then(|i| args.get(i + 1));
+        emu.wav = wav_path.map(|_| Vec::new());
         emu.debug = true; // surface CPU errors in trace mode
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -752,6 +780,11 @@ fn main() {
         emu.save_screenshot("trace.ppm");
         emu.save_bmp("trace.bmp");
         emu.save_png("trace.png");
+        if let (Some(path), Some(samples)) = (wav_path, &emu.wav) {
+            if let Err(e) = save_wav(path, samples, emu.audio.sample_rate()) {
+                eprintln!("WAV save failed: {e}");
+            }
+        }
         return;
     }
 

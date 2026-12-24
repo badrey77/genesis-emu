@@ -151,43 +151,42 @@ impl Psg {
     /// State (phase counters, LFSR) is preserved across calls so the output
     /// is continuous between frames.
     pub fn generate_samples(&mut self, sample_rate: u32, n_samples: usize) -> Vec<i16> {
-        let ticks_per_sample = PSG_CLOCK / sample_rate as f64;
-        let mut out = Vec::with_capacity(n_samples);
+        (0..n_samples).map(|_| self.next_sample(sample_rate as f64)).collect()
+    }
 
-        for _ in 0..n_samples {
-            let mut mix = 0i32;
+    /// Synthesize one mono sample at `sample_rate` Hz.
+    pub fn next_sample(&mut self, sample_rate: f64) -> i16 {
+        let ticks_per_sample = PSG_CLOCK / sample_rate;
+        let mut mix = 0i32;
 
-            // ── Tone channels ─────────────────────────────────────────────────
-            for ch in 0..3usize {
-                let period = self.tone_period[ch] as f64;
-                if period >= 1.0 {
-                    self.tone_phase[ch] += ticks_per_sample;
-                    // Toggle every N PSG ticks (half-cycle = period).
-                    while self.tone_phase[ch] >= period {
-                        self.tone_phase[ch] -= period;
-                        self.tone_out[ch] = !self.tone_out[ch];
-                    }
-                }
-                if self.tone_out[ch] {
-                    mix += VOLUME[self.tone_vol[ch] as usize] as i32;
+        // ── Tone channels ─────────────────────────────────────────────────
+        for ch in 0..3usize {
+            let period = self.tone_period[ch] as f64;
+            if period >= 1.0 {
+                self.tone_phase[ch] += ticks_per_sample;
+                // Toggle every N PSG ticks (half-cycle = period).
+                while self.tone_phase[ch] >= period {
+                    self.tone_phase[ch] -= period;
+                    self.tone_out[ch] = !self.tone_out[ch];
                 }
             }
-
-            // ── Noise channel ─────────────────────────────────────────────────
-            let noise_period = self.noise_half_period() as f64;
-            self.noise_phase += ticks_per_sample;
-            while self.noise_phase >= noise_period {
-                self.noise_phase -= noise_period;
-                self.advance_lfsr();
+            if self.tone_out[ch] {
+                mix += VOLUME[self.tone_vol[ch] as usize] as i32;
             }
-            if self.noise_out {
-                mix += VOLUME[self.noise_vol as usize] as i32;
-            }
-
-            out.push(mix.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
         }
 
-        out
+        // ── Noise channel ─────────────────────────────────────────────────
+        let noise_period = self.noise_half_period() as f64;
+        self.noise_phase += ticks_per_sample;
+        while self.noise_phase >= noise_period {
+            self.noise_phase -= noise_period;
+            self.advance_lfsr();
+        }
+        if self.noise_out {
+            mix += VOLUME[self.noise_vol as usize] as i32;
+        }
+
+        mix.clamp(i16::MIN as i32, i16::MAX as i32) as i16
     }
 
     /// Half-period of the noise clock in PSG ticks.

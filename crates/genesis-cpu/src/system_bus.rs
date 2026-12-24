@@ -154,11 +154,14 @@ impl SystemBus {
             v
         };
 
+        let mut apu = Apu::new();
+        apu.z80.bus.cart = rom.data.as_slice().into();
+
         SystemBus {
             rom,
             ram: Box::new([0u8; 0x10000]),
             vdp: Vdp::new(),
-            apu: Apu::new(),
+            apu,
             joypad1: Joypad::new(),
             joypad2: Joypad::new(),
             io_ctrl: [0; 3],
@@ -170,22 +173,6 @@ impl SystemBus {
             tmss_reg: 0,
             version_byte,
         }
-    }
-
-    /// Refresh the Z80's 32 KB bank window from 68K ROM/RAM.
-    /// Call this after `apu.z80.bus.bank_changed` is set.
-    pub fn refresh_z80_bank(&mut self) {
-        let start = self.apu.z80.bus.bank_start() as usize;
-        let rom_len = self.rom.data.len();
-        for i in 0..0x8000usize {
-            let addr = start.wrapping_add(i);
-            self.apu.z80.bus.bank_window[i] = match addr {
-                a if a < rom_len && a <= 0x3FFFFF => self.rom.data[a],
-                a if a >= 0xFF0000              => self.ram[a & 0xFFFF],
-                _                               => 0xFF,
-            };
-        }
-        self.apu.z80.bus.bank_changed = false;
     }
 
     /// Save battery SRAM to a file (no-op if this ROM has no SRAM).
@@ -815,16 +802,10 @@ mod tests {
     }
 
     #[test]
-    fn refresh_z80_bank_reads_rom() {
+    fn z80_bank_window_reads_rom() {
         let mut bus = make_bus();
-        // Write a sentinel byte into ROM (byte 0x100 in our test ROM = "S" from header)
-        // Bank 0: bank_start = 0x000000 → bank_window[0x100] should match ROM[0x100]
-        // Our test ROM has 0x0100 = 'S' (0x53) from "SEGA MEGA DRIVE " header
-        // bank_addr = 0 → bank_start = 0 → maps ROM[0x0000..0x7FFF]
-        bus.refresh_z80_bank();
-        assert_eq!(bus.apu.z80.bus.bank_window[0],
-                   bus.rom.data[0],
-                   "bank window[0] should mirror ROM[0]");
+        // Bank 0 maps ROM[0x0000..0x8000].
+        assert_eq!(bus.read_byte(0xA08004).unwrap(), 0xAB);
     }
 
     // ── Step 15: Z80/68K interleaving ────────────────────────────────────────
@@ -883,6 +864,6 @@ mod tests {
             bus.write_byte(0xA06000, 0x01).unwrap();
         }
 
-        assert!(bus.apu.z80.bus.bank_changed);
+        assert_eq!(bus.apu.z80.bus.bank_start(), 0x1FF << 15);
     }
 }

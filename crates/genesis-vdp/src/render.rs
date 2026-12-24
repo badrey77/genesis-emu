@@ -2,7 +2,7 @@
 
 use super::registers::{VdpRegisters, HScrollMode, VScrollMode, Mode1, Mode4};
 use super::vram::{Vram, Cram, Vsram};
-use super::dma::{DmaTarget, dma_fill};
+use super::dma::dma_fill;
 
 const PRIO_BG:          u8 = 0;
 const PRIO_PLANE_B_LO:  u8 = 1;

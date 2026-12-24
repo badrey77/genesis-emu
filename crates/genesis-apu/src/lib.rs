@@ -16,7 +16,11 @@ pub mod ym2612;
 pub use psg::Psg;
 pub use ym2612::Ym2612;
 
+use std::sync::Arc;
 use iz80::{Cpu, Machine};
+
+/// Z80 clock, NTSC (master clock / 15).
+const Z80_CLOCK: u32 = 3_579_545;
 
 // ── Z80 bus ───────────────────────────────────────────────────────────────────
 
@@ -27,16 +31,15 @@ pub struct Z80Bus {
 
     /// 9-bit bank register: selects a 32 KB window into the 68K address space
     /// at 0x8000–0xFFFF.  Loaded one bit at a time via writes to 0x6000.
-    bank_addr:      u16,
-    bank_bits_left: u8,   // bits still to shift in before register is complete
-    /// Set to true when the bank register changes; cleared by SystemBus after
-    /// it refreshes `bank_window` from 68K memory.
-    pub bank_changed: bool,
+    bank_addr: u16,
 
-    /// Cached copy of the 32 KB 68K bank window refreshed by the 68K side.
-    pub bank_window: Box<[u8; 0x8000]>,
+    /// Cartridge ROM, read through the bank window.
+    pub cart: Arc<[u8]>,
 
-    // ── Audio-chip register state (stubs — filled in by Steps 16-24) ──────────
+    /// YM2612 timers; live here so status reads see them cycle by cycle.
+    pub timers: ym2612::Timers,
+
+    // ── Audio-chip register state ──────────
     /// YM2612 address latch (part 0/1)
     pub ym2612_addr: [u8; 2],
     /// YM2612 write queue: (part, addr, data) tuples waiting to be processed
@@ -50,28 +53,12 @@ impl Z80Bus {
         Z80Bus {
             ram:            Box::new([0u8; 0x2000]),
             bank_addr:      0,
-            bank_bits_left: 9,
-            bank_changed:   false,
-            bank_window:    Box::new([0xFFu8; 0x8000]),
+            cart:           Arc::from([]),
+            timers:         ym2612::Timers::default(),
             ym2612_addr:    [0; 2],
             ym2612_writes:  Vec::new(),
             psg_writes:     Vec::new(),
         }
-    }
-
-    /// Refresh the 32 KB bank window from 68K ROM/RAM.
-    /// `rom` is the full ROM byte slice; `ram` is the 64 KB work RAM.
-    pub fn refresh_bank_window(&mut self, rom: &[u8], ram: &[u8]) {
-        let start = self.bank_start() as usize;
-        for i in 0..0x8000usize {
-            let addr = start.wrapping_add(i);
-            self.bank_window[i] = match addr {
-                a if a <= 0x3FFFFF => *rom.get(a).unwrap_or(&0xFF),
-                a if a >= 0xFF0000 => *ram.get(a & 0xFFFF).unwrap_or(&0),
-                _ => 0xFF,
-            };
-        }
-        self.bank_changed = false;
     }
 
     /// The 68K byte address of the start of the current bank window.
@@ -81,11 +68,6 @@ impl Z80Bus {
 
     fn shift_bank_bit(&mut self, val: u8) {
         self.bank_addr = (self.bank_addr >> 1) | (((val & 1) as u16) << 8);
-        self.bank_bits_left = self.bank_bits_left.saturating_sub(1);
-        if self.bank_bits_left == 0 {
-            self.bank_bits_left = 9;
-            self.bank_changed = true; // full 9-bit value just latched
-        }
     }
 
     /// Read from the Z80-visible address space.
@@ -95,11 +77,13 @@ impl Z80Bus {
             0x0000..=0x1FFF => self.ram[address as usize],
             0x2000..=0x3FFF => self.ram[(address & 0x1FFF) as usize],
 
-            // YM2612 status.
-            // Bit 7 = busy. Stub returns not busy so 68K/Z80 init code can progress.
-            0x4000..=0x4003 => 0x00,
+            0x4000..=0x4003 => self.timers.status(),
 
-            0x8000..=0xFFFF => self.bank_window[(address - 0x8000) as usize],
+            // Only cartridge ROM is readable; work RAM is not reachable on hardware.
+            0x8000..=0xFFFF => {
+                let addr = self.bank_start() as usize + (address & 0x7FFF) as usize;
+                self.cart.get(addr).copied().unwrap_or(0xFF)
+            }
 
             _ => 0xFF,
         }
@@ -114,7 +98,10 @@ impl Z80Bus {
 
             // YM2612 — latch address or enqueue data write.
             0x4000 => self.ym2612_addr[0] = value,
-            0x4001 => self.ym2612_writes.push((0, self.ym2612_addr[0], value)),
+            0x4001 => {
+                self.timers.write(self.ym2612_addr[0], value);
+                self.ym2612_writes.push((0, self.ym2612_addr[0], value));
+            }
             0x4002 => self.ym2612_addr[1] = value,
             0x4003 => self.ym2612_writes.push((1, self.ym2612_addr[1], value)),
 
@@ -124,9 +111,10 @@ impl Z80Bus {
             // PSG write port.
             0x6100 | 0x7F11 => self.psg_writes.push(value),
 
-            // 68K bank window.
+            // 68K bank window: ROM ignores writes, but the PSG is reachable.
             0x8000..=0xFFFF => {
-                self.bank_window[(address - 0x8000) as usize] = value;
+                let addr = self.bank_start() + (address & 0x7FFF) as u32;
+                if addr & 0xFF_FFF9 == 0xC0_0011 { self.psg_writes.push(value); }
             }
 
             _ => {}
@@ -156,13 +144,15 @@ impl Machine for Z80Bus {
 pub struct Z80 {
     pub cpu: Cpu,
     pub bus: Z80Bus,
+    /// Level of the /INT line (the VDP holds it for one scanline per VBlank).
+    pub int_line: bool,
     /// Cumulative Z80 cycles executed (for interleave scheduling)
     pub cycles: u64,
 }
 
 impl Z80 {
     pub fn new() -> Self {
-        Z80 { cpu: Cpu::new(), bus: Z80Bus::new(), cycles: 0 }
+        Z80 { cpu: Cpu::new(), bus: Z80Bus::new(), int_line: false, cycles: 0 }
     }
 
     /// Assert the hardware reset line.  The Z80 will restart from address 0x0000.
@@ -170,13 +160,14 @@ impl Z80 {
         self.cpu.signal_reset();
     }
 
-    /// Assert the /INT line (driven by YM2612 timer overflow).
-    pub fn interrupt(&mut self) {
-        self.cpu.signal_interrupt(true);
-    }
-
     /// Execute one Z80 instruction.  Returns the number of Z80 cycles consumed.
     pub fn step(&mut self) -> u32 {
+        // iz80 leaves HALT whenever its interrupt input is set, even with
+        // interrupts disabled, and panics in modes 0 and 2. Only raise the
+        // input when the interrupt can really be taken, in mode 1.
+        let (enabled, mode) = self.cpu.immutable_registers().get_interrupt_mode();
+        self.cpu.signal_interrupt(self.int_line && enabled && mode == 1);
+
         if self.cpu.is_halted() {
             return 4; // HALT idles at 4 cycles until an interrupt
         }
@@ -185,15 +176,6 @@ impl Z80 {
         let elapsed = (self.cpu.cycle_count() - before) as u32;
         self.cycles += elapsed as u64;
         elapsed
-    }
-
-    /// Run until at least `target_cycles` Z80 cycles have been consumed.
-    pub fn run_cycles(&mut self, target_cycles: u32) {
-        let mut remaining = target_cycles;
-        while remaining > 0 {
-            let c = self.step();
-            remaining = remaining.saturating_sub(c);
-        }
     }
 
     pub fn pc(&self) -> u16 { self.cpu.immutable_registers().pc() }
@@ -215,6 +197,13 @@ pub struct Apu {
     pub bus_req:  bool,
     /// True while the 68K is holding the Z80 in reset.
     pub in_reset: bool,
+    sample_rate: u32,
+    /// Cycles already run beyond what `run` was asked for.
+    overrun: u32,
+    /// Progress towards the next output sample, in units of 1/sample_rate cycles.
+    sample_clock: u32,
+    /// Interleaved stereo output not yet collected by `take_audio`.
+    audio: Vec<i16>,
 }
 
 impl Apu {
@@ -225,17 +214,58 @@ impl Apu {
             ym:  Ym2612::new(),
             bus_req: false,
             in_reset: true,
+            sample_rate: 44_100,
+            overrun: 0,
+            sample_clock: 0,
+            audio: Vec::new(),
         };
         apu.z80.reset();
         apu
     }
 
-    /// Run the Z80 for approximately `z80_cycles` cycles.
-    /// No-ops when bus is requested or CPU is in reset.
+    /// Set the output sample rate in Hz.
+    pub fn set_sample_rate(&mut self, hz: u32) { self.sample_rate = hz; }
+
+    /// Drive the Z80 /INT line.
+    pub fn set_int(&mut self, active: bool) { self.z80.int_line = active; }
+
+    /// Advance the sound hardware by `z80_cycles`. The timers and sound chips
+    /// always run; the Z80 itself is paused by BUSREQ or RESET.
+    /// Instruction overshoot is deducted from the next call.
     pub fn run(&mut self, z80_cycles: u32) {
-        if self.bus_req || self.in_reset { return; }
-        self.z80.run_cycles(z80_cycles);
+        let mut elapsed = self.overrun;
+        while elapsed < z80_cycles {
+            let cycles = if self.bus_req || self.in_reset {
+                (z80_cycles - elapsed).min(16)
+            } else {
+                self.z80.step()
+            };
+            self.z80.bus.timers.tick(cycles);
+            self.advance_audio(cycles);
+            elapsed += cycles;
+        }
+        self.overrun = elapsed - z80_cycles;
     }
+
+    /// Emit the output samples due after `cycles`, applying register writes at
+    /// the sample where they happened (sample playback depends on this).
+    fn advance_audio(&mut self, cycles: u32) {
+        self.sample_clock += cycles * self.sample_rate;
+        while self.sample_clock >= Z80_CLOCK {
+            self.sample_clock -= Z80_CLOCK;
+            self.drain_psg_writes();
+            self.drain_ym_writes();
+            let rate = self.sample_rate as f64;
+            // PSG is halved for headroom.
+            let psg = self.psg.next_sample(rate) / 2;
+            let [l, r] = self.ym.next_sample(rate);
+            self.audio.push(psg.saturating_add(l));
+            self.audio.push(psg.saturating_add(r));
+        }
+    }
+
+    /// Take the interleaved stereo samples produced since the last call.
+    pub fn take_audio(&mut self) -> Vec<i16> { std::mem::take(&mut self.audio) }
 
     /// Called by the bus when the 68K writes to 0xA11100 (Z80 BUSREQ).
     /// `request = true` means the 68K wants the bus.
@@ -248,6 +278,10 @@ impl Apu {
     pub fn set_reset(&mut self, active: bool) {
         if active && !self.in_reset {
             self.z80.reset();
+            // The same line resets the YM2612.
+            self.ym = Ym2612::new();
+            self.z80.bus.timers = ym2612::Timers::default();
+            self.z80.bus.ym2612_writes.clear();
         }
         self.in_reset = active;
     }
@@ -266,29 +300,6 @@ impl Apu {
         }
     }
 
-    /// Generate one video frame of stereo i16 audio at `sample_rate` Hz.
-    ///
-    /// Drains both write queues, synthesises PSG (mono → stereo) and YM2612
-    /// (stereo), then mixes them into a single interleaved [L, R, …] buffer.
-    pub fn generate_audio_frame(&mut self, sample_rate: u32) -> Vec<i16> {
-        self.drain_psg_writes();
-        self.drain_ym_writes();
-
-        let n = sample_rate as usize / 60; // ≈ 735 @ 44100 Hz
-
-        let psg_mono = self.psg.generate_samples(sample_rate, n);
-        let ym_stereo = self.ym.generate_samples(sample_rate, n);
-
-        // Mix PSG (mono, scaled ÷2 for headroom) with YM2612 (stereo).
-        (0..n).flat_map(|i| {
-            let psg = psg_mono[i] / 2;
-            let ym_l = ym_stereo[i * 2];
-            let ym_r = ym_stereo[i * 2 + 1];
-            let l = (psg as i32 + ym_l as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let r = (psg as i32 + ym_r as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            [l, r]
-        }).collect()
-    }
 }
 
 impl Default for Apu {
@@ -394,5 +405,67 @@ mod tests {
         apu.set_reset(false); // release reset
         apu.run(8);
         assert!(apu.z80.pc() > 0, "Z80 should advance after reset is released");
+    }
+
+    /// APU out of reset, running `code` from address 0.
+    fn apu_with_code(code: &[u8]) -> Apu {
+        let mut apu = Apu::new();
+        apu.z80.bus.ram[..code.len()].copy_from_slice(code);
+        apu.set_reset(false);
+        apu
+    }
+
+    #[test]
+    fn vblank_interrupt_reaches_z80_handler() {
+        // LD SP,1F00; IM 1; EI; HALT        handler at 0038: LD A,55; LD (1000),A; RET
+        let mut apu = apu_with_code(&[0x31, 0x00, 0x1F, 0xED, 0x56, 0xFB, 0x76]);
+        apu.z80.bus.ram[0x38..0x3E].copy_from_slice(&[0x3E, 0x55, 0x32, 0x00, 0x10, 0xC9]);
+        apu.run(228);
+        assert_eq!(apu.z80.bus.ram[0x1000], 0, "still halted");
+        apu.set_int(true);
+        apu.run(228);
+        assert_eq!(apu.z80.bus.ram[0x1000], 0x55);
+    }
+
+    #[test]
+    fn masked_interrupt_does_not_leave_halt() {
+        let mut apu = apu_with_code(&[0xF3, 0x76, 0x3E, 0x55, 0x32, 0x00, 0x10]); // DI; HALT; ...
+        apu.set_int(true);
+        apu.run(500);
+        assert_eq!(apu.z80.bus.ram[0x1000], 0);
+    }
+
+    #[test]
+    fn bank_switch_takes_effect_immediately() {
+        let mut bus = Z80Bus::new();
+        let mut rom = vec![0u8; 0x10000];
+        rom[0x8005] = 0xAB;
+        bus.cart = rom.into();
+        for bit in [1u8, 0, 0, 0, 0, 0, 0, 0, 0] { bus.poke(0x6000, bit); }
+        assert_eq!(bus.peek(0x8005), 0xAB);
+    }
+
+    #[test]
+    fn dac_writes_land_on_separate_samples() {
+        let mut apu = Apu::new();
+        for (reg, val) in [(0x2B, 0x80), (0x2A, 0xFF)] {
+            apu.z80.bus.write_z80_space(0x4000, reg);
+            apu.z80.bus.write_z80_space(0x4001, val);
+        }
+        apu.run(200); // two samples
+        apu.z80.bus.write_z80_space(0x4001, 0x00);
+        apu.run(200);
+        let out = apu.take_audio();
+        assert!(out[0] > 0);
+        assert!(*out.last().unwrap() < 0);
+    }
+
+    #[test]
+    fn one_second_of_cycles_gives_one_second_of_audio() {
+        let mut apu = Apu::new();
+        apu.set_sample_rate(48_000);
+        for _ in 0..1000 { apu.run(Z80_CLOCK / 1000); }
+        let frames = apu.take_audio().len() / 2;
+        assert!((47_990..=48_000).contains(&frames), "{frames}");
     }
 }
