@@ -1,7 +1,9 @@
 //! Genesis emulator — main entry point.
 //!
-//! Usage: genesis <rom.bin> [--scale N] [--debug]
-//!        genesis <rom.bin> --trace FRAMES [--wav out.wav]   (headless)
+//! Usage: genesis <rom.bin> [--scale N] [--region J|U|E] [--debug]
+//!        genesis <rom.bin> --trace FRAMES [--wav out.wav] [--region J|U|E]   (headless)
+//!
+//! The region (E = PAL, 50 Hz) comes from the ROM header unless given.
 //!
 //! Controls (Player 1):
 //!   Arrow keys      → D-pad
@@ -73,7 +75,7 @@ fn digit(key: VirtualKeyCode) -> Option<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: genesis <rom.bin> [--scale N] [--debug]");
+        eprintln!("Usage: genesis <rom.bin> [--scale N] [--region J|U|E] [--debug]");
         std::process::exit(1);
     }
 
@@ -109,6 +111,13 @@ fn main() {
         std::process::exit(1);
     });
     emu.debug = debug_flag;
+    if let Some(i) = args.iter().position(|a| a == "--region") {
+        let code = args.get(i + 1).map_or("", String::as_str);
+        if let Err(e) = emu.force_region(code) {
+            eprintln!("--region: {e}");
+            std::process::exit(1);
+        }
+    }
 
     emu.diag_dump = diag_dump_flag;
 

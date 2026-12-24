@@ -412,4 +412,25 @@ mod tests {
         for _ in 0..20 { pal.run_frame(); other.run_frame(); }
         assert!(pal.save_state() == other.save_state());
     }
+
+    /// Rewind history returns the machine's exact past states, and play
+    /// continued from any of them repeats what happened the first time.
+    #[test]
+    fn rewinding_the_real_machine_is_exact() {
+        let mut emu = Emulator::new(&synthetic_rom(false), None, Box::new(NullOut)).unwrap();
+        let mut history = crate::rewind::RewindBuffer::new(8 << 20);
+        let mut states = Vec::new();
+        for _ in 0..40 {
+            for _ in 0..3 { emu.run_frame(); }
+            states.push(emu.save_state());
+            history.push(emu.save_state());
+        }
+        let last = states.last().unwrap().clone();
+        for past in states.iter().rev().take(30) {
+            assert!(history.step_back().unwrap()[..] == past[..]);
+        }
+        emu.load_state(&states[10]).unwrap();
+        for _ in 0..29 * 3 { emu.run_frame(); }
+        assert!(emu.save_state() == last);
+    }
 }

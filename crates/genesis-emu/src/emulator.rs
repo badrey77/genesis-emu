@@ -93,7 +93,6 @@ impl Emulator {
 
     /// Override the console region chosen from the ROM header: "J", "U" or "E"
     /// (PAL), in either case. Call before the first frame.
-    #[allow(dead_code)] // not wired to the command line yet
     pub(crate) fn force_region(&mut self, code: &str) -> Result<(), String> {
         let region = match code.to_ascii_uppercase().as_str() {
             "J" => ConsoleRegion::Japan,
