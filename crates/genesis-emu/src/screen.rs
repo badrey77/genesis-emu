@@ -6,6 +6,15 @@ pub(crate) const FONT_SIZE: usize = 8;
 
 pub(crate) type Color = [u8; 3];
 
+pub(crate) const BACKGROUND: Color = [16, 20, 40];
+pub(crate) const BAR: Color = [28, 36, 72];
+pub(crate) const HIGHLIGHT: Color = [40, 84, 176];
+pub(crate) const TEXT: Color = [214, 220, 236];
+pub(crate) const DIM: Color = [136, 146, 176];
+
+/// Width of the ROM list and menus.
+pub(crate) const WIDTH: usize = 320;
+
 pub(crate) struct Screen {
     pub(crate) width: usize,
     pub(crate) height: usize,
@@ -16,6 +25,39 @@ pub(crate) struct Screen {
 impl Screen {
     pub(crate) fn new(width: usize, height: usize) -> Self {
         Screen { width, height, pixels: vec![0xFF; width * height * 4] }
+    }
+
+    /// A picture at least as wide as the menus, with black borders if needed.
+    pub(crate) fn framed(pixels: &[u8], width: usize, height: usize) -> Self {
+        let mut s = Screen::new(width.max(WIDTH), height);
+        s.fill(0, 0, s.width, height, [0; 3]);
+        let left = (s.width - width) / 2 * 4;
+        for (to, from) in s.pixels.chunks_exact_mut(s.width * 4).zip(pixels.chunks_exact(width * 4)) {
+            to[left..][..from.len()].copy_from_slice(from);
+        }
+        s
+    }
+
+    /// Darken everything, to stand back behind a menu.
+    pub(crate) fn dim(&mut self) {
+        for pixel in self.pixels.chunks_exact_mut(4) {
+            for c in &mut pixel[..3] { *c = (*c as u16 * 2 / 5) as u8; }
+        }
+    }
+
+    /// Show a line of text in the bottom left corner.
+    pub(crate) fn note(&mut self, text: &str) {
+        // Tall pictures come enlarged.
+        let zoom = (self.width / WIDTH).max(1);
+        let text = clip(text, self.width / zoom / FONT_SIZE - 1);
+        let mut note = Screen::new(text.chars().count() * FONT_SIZE + 6, FONT_SIZE + 5);
+        note.fill(0, 0, note.width, note.height, BAR);
+        note.text(3, 3, &text, TEXT);
+        let top = self.height.saturating_sub(note.height * zoom);
+        for (i, pixel) in note.pixels.chunks_exact(4).enumerate() {
+            let (x, y) = (i % note.width * zoom, top + i / note.width * zoom);
+            self.fill(x, y, zoom, zoom, [pixel[0], pixel[1], pixel[2]]);
+        }
     }
 
     /// Parts outside the picture are left out.
@@ -129,6 +171,28 @@ mod tests {
         assert_eq!(fit(4, 8), (4, vec![0, 0, 100, 100, 200, 200, 40, 40]));
         assert_eq!(fit(1, 2), (1, vec![50, 120]));
         assert_eq!(fit(1, 1), (1, vec![50, 120]), "never smaller");
+    }
+
+    #[test]
+    fn narrow_pictures_are_centred_behind_menus() {
+        let s = Screen::framed(&[9; 256 * 2 * 4], 256, 2);
+        assert_eq!((s.width, s.height, s.pixels.len()), (320, 2, 320 * 2 * 4));
+        assert_eq!(s.pixels[319 * 4..][..3], [0; 3]);
+        assert_eq!((s.pixels[32 * 4], s.pixels[(32 + 255) * 4], s.pixels[(32 + 256) * 4]), (9, 9, 0));
+        let mut s = Screen::framed(&[100; 320 * 4], 320, 1);
+        s.dim();
+        assert_eq!(s.pixels[..3], [40; 3]);
+    }
+
+    #[test]
+    fn notes_keep_their_size_on_enlarged_pictures() {
+        let height = |zoom: usize| {
+            let mut s = Screen::new(320 * zoom, 224 * zoom);
+            s.note(&"long ".repeat(20));
+            s.pixels.chunks_exact(320 * zoom * 4).filter(|row| row[..3] == BAR).count()
+        };
+        assert_eq!((height(1), height(3)), (13, 39));
+        Screen::new(8, 4).note("x");
     }
 
     #[test]

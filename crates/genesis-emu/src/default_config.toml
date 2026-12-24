@@ -9,6 +9,9 @@ rom_dir = ''
 # Window size, in multiples of 320x224 (1 to 16).
 scale = 2
 
+# Fill the screen instead.
+fullscreen = false
+
 # Console region: "auto" (from the ROM), "J", "U" or "E" (PAL, 50 Hz).
 region = "auto"
 
@@ -59,7 +62,10 @@ z = ""
 mode = ""
 
 [keys.system]
-quit = "Escape"
+menu = "Escape"         # in the ROM list it is F4
+help = "H"
+quit = ""
+restart = ""            # start the game from the beginning
 browser = "F3"          # leave the game for the ROM list
 debug = "F1"
 screenshot = "F2"
@@ -71,6 +77,12 @@ slower = "Minus"
 faster = "Equals"
 pause = "P"
 advance_frame = "N"     # while paused
+previous_slot = "F6"
+next_slot = "F7"
+volume_down = "Comma"
+volume_up = "Period"
+mute = "M"
+fullscreen = "F11"
 slot_0 = "0"
 slot_1 = "1"
 slot_2 = "2"

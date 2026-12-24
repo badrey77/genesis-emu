@@ -7,14 +7,16 @@ use std::path::{Path, PathBuf};
 use genesis_core::rom::Rom;
 use winit::event::VirtualKeyCode;
 
-use crate::screen::{clip, clip_middle, clip_start, Color, Screen, FONT_SIZE};
+use crate::screen::{
+    clip, clip_middle, clip_start, Color, Screen, BACKGROUND, BAR, DIM, FONT_SIZE, HIGHLIGHT, TEXT,
+    WIDTH,
+};
 
 const EXTENSIONS: [&str; 4] = ["bin", "md", "gen", "smd"];
 /// Enough of a file for its header: a .smd file has 512 bytes of its own, then
 /// blocks of 16 KiB with even and odd bytes apart.
 const HEADER_BYTES: u64 = 512 + 16 * 1024;
 
-const WIDTH: usize = 320;
 const HEIGHT: usize = 224;
 const MARGIN: usize = 4;
 const COLUMNS: usize = (WIDTH - 2 * MARGIN) / FONT_SIZE;
@@ -25,11 +27,6 @@ pub(crate) const ROWS: usize = 15;
 /// Characters for the region at the right of a row.
 const REGION_COLUMNS: usize = 4;
 
-const BACKGROUND: Color = [16, 20, 40];
-const BAR: Color = [28, 36, 72];
-const HIGHLIGHT: Color = [40, 84, 176];
-const TEXT: Color = [214, 220, 236];
-const DIM: Color = [136, 146, 176];
 const FOLDER: Color = [240, 200, 96];
 const ERROR: Color = [255, 136, 120];
 
@@ -261,6 +258,7 @@ impl Browser {
         }
         if self.search.is_empty() {
             s.text(MARGIN, 200, "Type to search", DIM);
+            s.text(WIDTH - MARGIN - 7 * FONT_SIZE, 200, "F4:menu", DIM);
         } else {
             s.text(MARGIN, 200, &format!("Search: {}_", clip_start(&self.search, COLUMNS - 9)), FOLDER);
         }

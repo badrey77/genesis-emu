@@ -27,7 +27,7 @@ pub fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&png_crc32(&crc_buf).to_be_bytes());
 }
 
-pub fn save_png_from_rgba_fb(path: &str, fb: &[u8], w: u32, h: u32) {
+pub fn encode_png(fb: &[u8], w: u32, h: u32) -> Vec<u8> {
     // Build filtered rows (filter=0, RGB triples)
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for row in 0..h as usize {
@@ -70,8 +70,11 @@ pub fn save_png_from_rgba_fb(path: &str, fb: &[u8], w: u32, h: u32) {
     png_chunk(&mut png, b"IHDR", &ihdr);
     png_chunk(&mut png, b"IDAT", &zlib);
     png_chunk(&mut png, b"IEND", &[]);
+    png
+}
 
-    if let Err(e) = std::fs::write(path, &png) {
+pub fn save_png_from_rgba_fb(path: &str, fb: &[u8], w: u32, h: u32) {
+    if let Err(e) = std::fs::write(path, encode_png(fb, w, h)) {
         eprintln!("PNG save failed: {e}");
     } else {
         println!("PNG saved to {path}");

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 /// Frames of play between rewind snapshots.
 pub(crate) const SNAPSHOT_INTERVAL: u32 = 3;
 
-const SPEEDS: [u32; 4] = [25, 50, 100, 200];
+/// Percent.
+pub(crate) const SPEEDS: [u32; 4] = [25, 50, 100, 200];
 const NORMAL: usize = 2;
 
 /// Ticks this late are made up; beyond it the schedule restarts from now.
@@ -73,6 +74,14 @@ impl Speed {
     pub(crate) fn slower(&mut self) { self.step = self.step.saturating_sub(1); }
     pub(crate) fn faster(&mut self) { self.step = (self.step + 1).min(SPEEDS.len() - 1); }
     pub(crate) fn toggle_pause(&mut self) { self.paused = !self.paused; }
+    pub(crate) fn paused(&self) -> bool { self.paused }
+
+    /// The speed chosen, in percent.
+    pub(crate) fn percent(&self) -> u32 { SPEEDS[self.step] }
+    /// Choose one of `SPEEDS`.
+    pub(crate) fn set_percent(&mut self, percent: u32) {
+        if let Some(step) = SPEEDS.iter().position(|&s| s == percent) { self.step = step; }
+    }
 
     /// Rewinding wins over pause, and pause over fast-forward.
     pub(crate) fn action(&self) -> Action {

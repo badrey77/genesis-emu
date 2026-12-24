@@ -10,6 +10,7 @@ use serde::{de::DeserializeOwned, Deserialize};
 use toml::{Table, Value};
 
 use crate::keys::{key_from_name, Bindings, SETTINGS};
+use crate::slots::write_slot;
 
 pub(crate) const DEFAULT_FILE: &str = include_str!("default_config.toml");
 
@@ -48,12 +49,16 @@ impl Region {
             Region::E => Some("E"),
         }
     }
+
+    /// The name in the configuration file.
+    fn name(self) -> &'static str { self.code().unwrap_or("auto") }
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Config {
     pub(crate) rom_dir: Option<PathBuf>,
     pub(crate) scale: u32,
+    pub(crate) fullscreen: bool,
     pub(crate) region: Region,
     /// Percent.
     pub(crate) volume: u32,
@@ -67,6 +72,7 @@ impl Default for Config {
         Config {
             rom_dir: None,
             scale: 2,
+            fullscreen: false,
             region: Region::Auto,
             volume: 100,
             rewind_memory_mb: 64,
@@ -128,6 +134,7 @@ pub(crate) fn parse(text: &str) -> (Config, Vec<String>) {
     take(&mut table, "rom_dir", &mut rom_dir, &mut problems);
     config.rom_dir = (!rom_dir.is_empty()).then(|| rom_dir.into());
     take(&mut table, "region", &mut config.region, &mut problems);
+    take(&mut table, "fullscreen", &mut config.fullscreen, &mut problems);
     for (name, setting, min, max) in [
         ("scale", &mut config.scale, 1, 16),
         ("volume", &mut config.volume, 0, 100),
@@ -207,6 +214,68 @@ pub(crate) fn write_default(path: &Path) -> Result<(), String> {
     })
 }
 
+/// The settings that can be changed in the menus.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MenuSettings {
+    pub(crate) scale: u32,
+    pub(crate) fullscreen: bool,
+    pub(crate) region: Region,
+    pub(crate) volume: u32,
+}
+
+/// Write settings into the file, made now if there is none. Everything else in
+/// it stays, comments too.
+pub(crate) fn save(path: &Path, settings: MenuSettings) -> Result<(), String> {
+    let error = |e: io::Error| format!("Cannot write {}: {e}", path.display());
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => DEFAULT_FILE.into(),
+        Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+    };
+    let new = with_settings(&old, settings)
+        .ok_or_else(|| format!("{} has mistakes, not changed", path.display()))?;
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(error)?; }
+    write_slot(path, new.as_bytes()).map_err(error)
+}
+
+/// `None` if the text is not a valid file, or too unusual to change safely.
+fn with_settings(text: &str, settings: MenuSettings) -> Option<String> {
+    let table = |text: &str| text.trim_start_matches('\u{feff}').parse::<Table>().ok();
+    let mut wanted = table(text)?;
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut added = false;
+    for (name, value) in [
+        ("scale", Value::from(i64::from(settings.scale))),
+        ("fullscreen", settings.fullscreen.into()),
+        ("region", settings.region.name().into()),
+        ("volume", i64::from(settings.volume).into()),
+    ] {
+        if wanted.get(name) == Some(&value) { continue }
+        // Settings outside of tables come before the first table.
+        let end = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+        let old = lines[..end].iter().position(|l| {
+            l.trim_start_matches('\u{feff}').split_once('=').is_some_and(|(n, _)| n.trim() == name)
+        });
+        let mut line = format!("{name} = {value}");
+        if let Some(old) = old {
+            if let Some((_, comment)) = lines[old].split_once('#') { line += &format!("  #{comment}"); }
+            lines[old] = line;
+        } else if end == lines.len() {
+            lines.push(line);
+        } else if added {
+            lines.insert(end - 1, line);
+        } else {
+            // An empty line keeps them apart from the table.
+            lines.splice(end..end, [line, String::new()]);
+            added = true;
+        }
+        wanted.insert(name.into(), value);
+    }
+    let ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let new = lines.join(ending) + ending;
+    (table(&new)? == wanted).then_some(new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,7 +299,7 @@ mod tests {
     #[test]
     fn default_file_lists_every_setting() {
         let table: Table = DEFAULT_FILE.parse().unwrap();
-        for name in ["rom_dir", "scale", "region", "volume", "rewind_memory_mb",
+        for name in ["rom_dir", "scale", "fullscreen", "region", "volume", "rewind_memory_mb",
                      "fast_forward_limit"] {
             assert!(table.contains_key(name), "{name}");
         }
@@ -321,6 +390,41 @@ mod tests {
         std::fs::write(&path, b"\xFF\xFE").unwrap();
         assert!(load(&path, true).1[0].contains("UTF-8"));
         assert_eq!(load(&dir.0, true).1.len(), 1, "a directory is not a file");
+    }
+
+    #[test]
+    fn saving_changes_only_the_settings() {
+        let s = MenuSettings { scale: 3, fullscreen: true, region: Region::E, volume: 40 };
+        let new = with_settings(DEFAULT_FILE, s).unwrap();
+        let expected = Config {
+            scale: 3, fullscreen: true, region: Region::E, volume: 40, ..Config::default()
+        };
+        assert_eq!(parse(&new), (expected, vec![]));
+        assert_eq!(new.lines().count(), DEFAULT_FILE.lines().count());
+        assert_eq!(with_settings(&new, s).unwrap(), new);
+
+        let old = "\u{feff}# mine\r\nvolume=5 # quiet\r\nrom_dir = 'a = b'\r\n[keys.system]\r\nmute = 'K'\r\n";
+        assert_eq!(with_settings(old, s).unwrap(),
+            "\u{feff}# mine\r\nvolume = 40  # quiet\r\nrom_dir = 'a = b'\r\nscale = 3\r\n\
+             fullscreen = true\r\nregion = \"E\"\r\n\r\n[keys.system]\r\nmute = 'K'\r\n");
+        assert_eq!(with_settings("volume = 40", s).unwrap(),
+            "volume = 40\nscale = 3\nfullscreen = true\nregion = \"E\"\n");
+        // Left alone rather than broken.
+        assert_eq!(with_settings("volume = = 3", s), None);
+        assert_eq!(with_settings("'volume' = 3", s), None);
+        assert_eq!(with_settings("rom_dir = \"\"\"\nvolume = 1\n\"\"\"", s), None);
+    }
+
+    #[test]
+    fn saving_makes_the_file() {
+        let dir = TestDir::new("config-save");
+        let path = dir.0.join("sub").join("config.toml");
+        let s = MenuSettings { scale: 2, fullscreen: false, region: Region::Auto, volume: 70 };
+        save(&path, s).unwrap();
+        assert_eq!(load(&path, true), (Config { volume: 70, ..Config::default() }, vec![]));
+        std::fs::write(&path, "bad =").unwrap();
+        assert!(save(&path, s).unwrap_err().contains("mistakes"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"bad =");
     }
 
     #[test]

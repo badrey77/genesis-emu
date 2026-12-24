@@ -311,6 +311,12 @@ impl Emulator {
         }
     }
 
+    /// The picture as a PNG file.
+    pub fn png(&self) -> Vec<u8> {
+        let (w, h, fb) = self.square_picture();
+        crate::output::encode_png(&fb, w, h)
+    }
+
     pub fn save_png(&self, path: &str) {
         let (w, h, fb) = self.square_picture();
         save_png_from_rgba_fb(path, &fb, w, h);

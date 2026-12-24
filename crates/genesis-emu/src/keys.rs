@@ -23,6 +23,15 @@ pub(crate) enum Action {
     Faster,
     Pause,
     AdvanceFrame,
+    Menu,
+    Help,
+    Restart,
+    PreviousSlot,
+    NextSlot,
+    VolumeDown,
+    VolumeUp,
+    Mute,
+    Fullscreen,
 }
 
 pub(crate) struct Setting {
@@ -46,7 +55,7 @@ const fn set(
 const fn pad(player: u8, bit: u8) -> Action { Action::Pad { player, bit } }
 const fn pad6(player: u8, bit: u8) -> Action { Action::Pad6 { player, bit } }
 
-pub(crate) const SETTINGS: [Setting; 46] = [
+pub(crate) const SETTINGS: [Setting; 55] = [
     set("player1", "up",    pad(1, 0), "Up"),
     set("player1", "down",  pad(1, 1), "Down"),
     set("player1", "left",  pad(1, 2), "Left"),
@@ -73,7 +82,10 @@ pub(crate) const SETTINGS: [Setting; 46] = [
     set("player2", "z",     pad6(2, 0), ""),
     set("player2", "mode",  pad6(2, 3), ""),
 
-    set("system", "quit",          Action::Quit,         "Escape"),
+    set("system", "menu",          Action::Menu,         "Escape"),
+    set("system", "help",          Action::Help,         "H"),
+    set("system", "quit",          Action::Quit,         ""),
+    set("system", "restart",       Action::Restart,      ""),
     set("system", "browser",       Action::Browser,      "F3"),
     set("system", "debug",         Action::Debug,        "F1"),
     set("system", "screenshot",    Action::Screenshot,   "F2"),
@@ -85,6 +97,12 @@ pub(crate) const SETTINGS: [Setting; 46] = [
     set("system", "faster",        Action::Faster,       "Equals"),
     set("system", "pause",         Action::Pause,        "P"),
     set("system", "advance_frame", Action::AdvanceFrame, "N"),
+    set("system", "previous_slot", Action::PreviousSlot, "F6"),
+    set("system", "next_slot",     Action::NextSlot,     "F7"),
+    set("system", "volume_down",   Action::VolumeDown,   "Comma"),
+    set("system", "volume_up",     Action::VolumeUp,     "Period"),
+    set("system", "mute",          Action::Mute,         "M"),
+    set("system", "fullscreen",    Action::Fullscreen,   "F11"),
     set("system", "slot_0", Action::Slot(0), "0"),
     set("system", "slot_1", Action::Slot(1), "1"),
     set("system", "slot_2", Action::Slot(2), "2"),
@@ -179,6 +197,17 @@ impl Bindings {
     pub(crate) fn get(&self, key: VirtualKeyCode) -> Option<Action> {
         self.0.get(&key).copied()
     }
+
+    /// The name of the key for `action`, or "" if it has none.
+    pub(crate) fn name(&self, action: Action) -> &'static str {
+        self.0.iter().find(|(_, a)| **a == action).map_or("", |(&key, _)| match key {
+            VirtualKeyCode::Minus => "-",
+            VirtualKeyCode::Equals => "=",
+            VirtualKeyCode::Comma => ",",
+            VirtualKeyCode::Period => ".",
+            _ => key_name(key),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -187,7 +216,7 @@ mod tests {
     use VirtualKeyCode as K;
 
     #[test]
-    fn defaults_are_the_original_keys() {
+    fn default_keys() {
         let b = Bindings::default();
         // Bits as in JoyInput.
         for (bit, (one, two)) in [
@@ -202,7 +231,7 @@ mod tests {
             assert_eq!(b.get(key), Some(pad6(1, bit as u8)));
         }
         for (key, action) in [
-            (K::Escape, Action::Quit), (K::Back, Action::Rewind), (K::Tab, Action::FastForward),
+            (K::Escape, Action::Menu), (K::Back, Action::Rewind), (K::Tab, Action::FastForward),
             (K::N, Action::AdvanceFrame), (K::F1, Action::Debug), (K::F2, Action::Screenshot),
             (K::F5, Action::SaveState), (K::F8, Action::LoadState), (K::Minus, Action::Slower),
             (K::Equals, Action::Faster), (K::P, Action::Pause), (K::Key0, Action::Slot(0)),
@@ -211,6 +240,7 @@ mod tests {
             assert_eq!(b.get(key), Some(action));
         }
         assert_eq!(b.get(K::B), None);
+        assert_eq!((b.name(Action::Slower), b.name(Action::Slot(3)), b.name(Action::Quit)), ("-", "3", ""));
     }
 
     #[test]

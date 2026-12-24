@@ -62,9 +62,7 @@ impl Frontend {
 
     /// Do whatever is due at `now`. Returns true if there is a new picture.
     pub(crate) fn tick(&mut self, machine: &mut impl Machine, now: Instant) -> bool {
-        if self.message.as_ref().is_some_and(|(_, until)| now >= *until) {
-            self.message = None;
-        }
+        self.expire_message(now);
         let frame = machine.frame_duration();
         let ticks = self.pacer.ticks_due(now, self.speed.tick_period(frame));
         if ticks == 0 { return false }
@@ -103,10 +101,27 @@ impl Frontend {
         title
     }
 
+    /// Text to show over the picture.
+    pub(crate) fn overlay(&self) -> Option<String> {
+        self.message.as_ref().map(|(text, _)| text.clone()).or_else(|| self.speed.label())
+    }
+
+    pub(crate) fn expire_message(&mut self, now: Instant) {
+        if self.message_deadline().is_some_and(|until| now >= until) { self.message = None; }
+    }
+
+    pub(crate) fn message_deadline(&self) -> Option<Instant> {
+        self.message.as_ref().map(|(_, until)| *until)
+    }
+
+    pub(crate) fn slot(&self) -> u8 { self.slot }
+
+    pub(crate) fn slot_used(&self, slot: u8) -> bool { slot_path(&self.rom_path, slot).exists() }
+
     pub(crate) fn select_slot(&mut self, slot: u8, now: Instant) {
         if slot >= SLOT_COUNT { return }
         self.slot = slot;
-        let empty = if slot_path(&self.rom_path, slot).exists() { "" } else { " (empty)" };
+        let empty = if self.slot_used(slot) { "" } else { " (empty)" };
         self.show(format!("Slot {slot} selected{empty}"), now);
     }
 
