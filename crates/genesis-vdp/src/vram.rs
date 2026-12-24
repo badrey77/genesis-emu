@@ -18,6 +18,11 @@ impl Vram {
         let a = (addr & 0xFFFE) as usize;
         ((self.0[a] as u16) << 8) | self.0[a + 1] as u16
     }
+    /// Read 32 bits; `addr` must be a multiple of 4.
+    pub fn read_long(&self, addr: u16) -> u32 {
+        let a = (addr & 0xFFFC) as usize;
+        u32::from_be_bytes([self.0[a], self.0[a + 1], self.0[a + 2], self.0[a + 3]])
+    }
     pub fn write_word(&mut self, addr: u16, val: u16) {
         let a = (addr & 0xFFFE) as usize;
         self.0[a]     = (val >> 8) as u8;
