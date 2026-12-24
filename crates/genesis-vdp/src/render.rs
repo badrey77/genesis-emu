@@ -364,8 +364,7 @@ impl Vdp {
             self.vram.write_word(self.vram_addr, val);
             let inc = self.regs.auto_inc();
             let addr = self.vram_addr;
-            dma_fill(&mut self.regs, &mut self.vram, addr, inc, fill_byte);
-            self.vram_addr = addr.wrapping_add(inc as u16);
+            self.vram_addr = dma_fill(&mut self.regs, &mut self.vram, addr, inc, fill_byte);
             return;
         }
 

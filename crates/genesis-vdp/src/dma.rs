@@ -57,8 +57,9 @@ where
             let src_addr = (regs.raw[21] as u16) | ((regs.raw[22] as u16) << 8);
             let mut s = src_addr;
             for _ in 0..length {
-                let byte = vram.read_byte(s);
-                vram.write_byte(vram_addr, byte);
+                // Byte accesses reach the other byte of the word, as in fills.
+                let byte = vram.read_byte(s ^ 1);
+                vram.write_byte(vram_addr ^ 1, byte);
                 s = s.wrapping_add(1);
                 vram_addr = vram_addr.wrapping_add(auto_inc as u16);
                 transferred += 1;
@@ -74,28 +75,31 @@ where
     transferred
 }
 
-/// VRAM fill with a specific fill byte
+/// VRAM fill with a specific fill byte, after the word that starts it has been
+/// written to `vram_addr`. Each byte goes to the other half of the word it is
+/// addressed to, which shows when the increment is 2: Thunder Force IV fills
+/// the two halves of its tile map entries separately. Returns the address
+/// after the fill.
 pub fn dma_fill(
     regs: &mut VdpRegisters,
     vram: &mut Vram,
     mut vram_addr: u16,
     auto_inc: u8,
     fill_byte: u8,
-) -> u32 {
+) -> u16 {
     let mut length = regs.dma_length();
     if length == 0 { length = 0x10000; }
 
-    // The byte that was already written to vram_addr stays; we fill the REST
     vram_addr = vram_addr.wrapping_add(auto_inc as u16);
-    for _ in 1..length {
-        vram.write_byte(vram_addr, fill_byte);
+    for _ in 0..length {
+        vram.write_byte(vram_addr ^ 1, fill_byte);
         vram_addr = vram_addr.wrapping_add(auto_inc as u16);
     }
 
     regs.raw[19] = 0;
     regs.raw[20] = 0;
 
-    length as u32
+    vram_addr
 }
 
 fn write_vdp_word(
@@ -199,35 +203,37 @@ mod tests {
         assert_eq!(vram.read_byte(0x2003), 0xDD);
     }
 
-    #[test]
-    fn dma_fill_writes_byte_to_range() {
+    /// Fill as a game does, over VRAM holding 0x11, and return the first bytes.
+    fn filled(addr: u16, inc: u8, length: u8, word: u16) -> (Vec<u8>, u16) {
         let mut regs = VdpRegisters::default();
-        regs.raw[15] = 1;   // auto-inc = 1
-        regs.raw[19] = 8;   // length = 8
-        regs.raw[20] = 0;
-
+        regs.raw[19] = length;
         let mut vram = Vram::default();
-        // Simulate: write_data already wrote the seed word to addr 0x0000,
-        // so dma_fill fills addr 0x0001..0x0007 with fill_byte.
-        vram.write_word(0x0000, 0xABCD); // seed write (hi=0xAB, lo=0xCD)
-        dma_fill(&mut regs, &mut vram, 0x0000, 1, 0xAB);
+        for i in 0..32 { vram.write_byte(i, 0x11); }
+        vram.write_word(addr, word);
+        let end = dma_fill(&mut regs, &mut vram, addr, inc, (word >> 8) as u8);
+        assert_eq!(regs.dma_length(), 0);
+        ((0..12).map(|i| vram.read_byte(i)).collect(), end)
+    }
 
-        // Byte 0x0000 was the seed (high byte of word = 0xAB)
-        assert_eq!(vram.read_byte(0x0000), 0xAB);
-        // Bytes 0x0001..0x0007 filled with 0xAB
-        for i in 1u16..8 {
-            assert_eq!(vram.read_byte(i), 0xAB, "byte {i} not filled");
-        }
+    #[test]
+    fn dma_fill_covers_a_range() {
+        // Games ask for one byte less than the size.
+        let (bytes, end) = filled(0, 1, 7, 0xABAB);
+        assert_eq!(bytes, [0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0x11, 0x11, 0x11, 0x11]);
+        assert_eq!(end, 8);
+    }
+
+    #[test]
+    fn dma_fill_by_words_writes_the_other_half() {
+        let (bytes, end) = filled(0, 2, 3, 0xABCD);
+        assert_eq!(bytes, [0xAB, 0xCD, 0x11, 0xAB, 0x11, 0xAB, 0x11, 0xAB, 0x11, 0x11, 0x11, 0x11]);
+        assert_eq!(end, 8);
     }
 
     #[test]
     fn dma_fill_length_zero_means_65536() {
-        let mut regs = VdpRegisters::default();
-        regs.raw[15] = 1;
-        regs.raw[19] = 0;
-        regs.raw[20] = 0;
         let mut vram = Vram::default();
-        let n = dma_fill(&mut regs, &mut vram, 0x0000, 1, 0xFF);
-        assert_eq!(n, 65536);
+        dma_fill(&mut VdpRegisters::default(), &mut vram, 0, 1, 0xFF);
+        assert!((0..=0xFFFF).all(|i| vram.read_byte(i) == 0xFF));
     }
 }

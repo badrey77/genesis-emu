@@ -74,9 +74,13 @@ impl Joypad {
     /// Read the data register value.
     ///
     /// Normal TH=1: bit6=1(TH) bit5=C  bit4=B  bits3:0=Right,Left,Down,Up
-    /// Normal TH=0: bit6=0(TH) bit5=Start bit4=A bits3:0=Right,Left,Down,Up
-    /// 6-button, count=3, TH=0: Start A 0 0 0 0  (marks 6-button to the game)
-    /// 6-button, count=4, TH=1: TH C B Mode X Y Z
+    /// Normal TH=0: bit6=0(TH) bit5=Start bit4=A bits3:0=0,0,Down,Up
+    /// 6-button, count=5, TH=0: Start A 0 0 0 0  (marks 6-button to the game)
+    /// 6-button, count=6, TH=1: TH C B Mode X Y Z
+    /// 6-button, count=7, TH=0: Start A 1 1 1 1
+    ///
+    /// The two zeros with TH=0 tell a game that a pad is plugged in. Gunstar
+    /// Heroes and Contra: Hard Corps ignore the port without them.
     pub fn read(&self) -> u8 {
         let dirs = self.buttons & 0x0F;
         let b    = (self.buttons >> 4) & 1;
@@ -85,8 +89,9 @@ impl Joypad {
         let st   = (self.buttons >> 7) & 1;
 
         match (self.th_count, self.th) {
-            (3, false) => (st << 5) | (a << 4),
-            (4, true) => {
+            (5, false) => (st << 5) | (a << 4),
+            (7, false) => (st << 5) | (a << 4) | 0x0F,
+            (6, true) => {
                 let z    = (self.buttons6 >> 0) & 1;
                 let y    = (self.buttons6 >> 1) & 1;
                 let x    = (self.buttons6 >> 2) & 1;
@@ -96,7 +101,7 @@ impl Joypad {
             _ => if self.th {
                 0x40 | (c << 5) | (b << 4) | dirs
             } else {
-                (st << 5) | (a << 4) | dirs
+                (st << 5) | (a << 4) | (dirs & 0x03)
             }
         }
     }
@@ -776,51 +781,43 @@ mod tests {
         assert_eq!(v & 0x40, 0x40, "TH bit should be 1 after write");
     }
 
-    #[test]
-    fn joypad_dirs_same_in_both_th_states() {
+    /// A pad with TH as an output, after `edges` changes of TH.
+    fn pad_after(edges: u8) -> Joypad {
         let mut j = Joypad::new();
         j.write_ctrl(0x40);
-        j.buttons = 0xFF & !0x05; // Up (bit0) and Left (bit2) pressed
-        // TH=1
-        let v1 = j.read();
-        // TH=0
-        j.write_data(0x00);
-        let v0 = j.read();
-        // Bits 3:0 should be identical in both reads
-        assert_eq!(v1 & 0x0F, v0 & 0x0F, "direction bits same in both TH states");
-        assert_eq!(v1 & 0x01, 0x00, "Up pressed in TH=1");
-        assert_eq!(v0 & 0x01, 0x00, "Up pressed in TH=0");
+        for i in 0..edges { j.write_data(if i & 1 == 0 { 0x00 } else { 0x40 }); }
+        j
     }
 
     #[test]
-    fn joypad_6btn_signal_at_count3() {
-        let mut j = Joypad::new();
-        j.write_ctrl(0x40);
-        j.buttons = 0xFF;
-        // 3 edges: TH goes 1→0 (count=1), 0→1 (count=2), 1→0 (count=3)
-        j.write_data(0x00); // count=1
-        j.write_data(0x40); // count=2
-        j.write_data(0x00); // count=3 → 6-button signal
-        let v = j.read();
-        assert_eq!(v & 0x0F, 0x00, "lower 4 bits must be 0 at count=3");
-        assert_eq!(v & 0x20, 0x20, "Start not pressed");
-        assert_eq!(v & 0x10, 0x10, "A not pressed");
+    fn joypad_th_low_shows_up_and_down_only() {
+        let mut j = pad_after(1);
+        assert_eq!(j.read(), 0x33, "nothing pressed: left and right read 0");
+        j.buttons = !0x05; // Up and Left
+        assert_eq!(j.read(), 0x32);
+        j.write_data(0x40);
+        assert_eq!(j.read(), 0x7A);
+    }
+
+    /// The type of device, worked out as Sega's manual says and games do.
+    #[test]
+    fn joypad_identifies_itself() {
+        let (high, low) = (pad_after(0).read(), pad_after(1).read());
+        let id = [high & 0x0C, high & 0x03, low & 0x0C, low & 0x03]
+            .iter().fold(0, |id, &bits| id << 1 | (bits != 0) as u8);
+        assert_eq!(id, 0x0D);
     }
 
     #[test]
-    fn joypad_6btn_extra_buttons_at_count4() {
-        let mut j = Joypad::new();
-        j.write_ctrl(0x40);
-        j.write_data(0x00); // count=1
-        j.write_data(0x40); // count=2
-        j.write_data(0x00); // count=3
-        j.write_data(0x40); // count=4, TH=1 → extra buttons
-        j.buttons  = 0xFF;
-        j.buttons6 = 0xFF & !(1 << 2); // X button pressed (bit 2 = 0)
-        let v = j.read();
-        assert_eq!(v & 0x04, 0x00, "bit 2 (X button) should be 0 when pressed");
-        assert_eq!(v & 0x40, 0x40, "TH bit should be 1");
-        assert_eq!(v & 0x08, 0x08, "Mode not pressed");
+    fn joypad_6btn_sequence() {
+        let read = |edges| {
+            let mut j = pad_after(edges);
+            j.buttons = !0x01;  // Up
+            j.buttons6 = !0x04; // X
+            j.read()
+        };
+        assert_eq!((0..9).map(read).collect::<Vec<_>>(),
+            [0x7E, 0x32, 0x7E, 0x32, 0x7E, 0x30, 0x7B, 0x3F, 0x7E]);
     }
 
     #[test]
@@ -836,7 +833,7 @@ mod tests {
         j.write_data(0x00); // count=2
         let v = j.read();
         // count=2, TH=0 → normal low (not 6-button signal)
-        assert_eq!(v & 0x0F, j.buttons & 0x0F, "direction bits normal after counter reset");
+        assert_eq!(v & 0x0F, 0x03, "direction bits normal after counter reset");
     }
 
     #[test]
