@@ -8,4 +8,4 @@ pub mod output;
 pub mod rewind;
 pub mod state;
 
-pub use emulator::{Emulator, JoyInput};
+pub use emulator::{Emulator, JoyInput, Monitor, RunEnd};
