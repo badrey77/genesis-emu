@@ -8,7 +8,6 @@ use genesis_machine::{rewind::RewindBuffer, Emulator};
 use crate::slots::{read_slot, slot_path, write_slot, SLOT_COUNT};
 use crate::speed::{run_within, Action, Pacer, Speed, SNAPSHOT_INTERVAL};
 
-const REWIND_BUDGET: usize = 64 << 20;
 const MESSAGE_TIME: Duration = Duration::from_secs(2);
 
 /// What the frontend needs from the emulated machine.
@@ -46,11 +45,13 @@ pub(crate) struct Frontend {
 }
 
 impl Frontend {
-    pub(crate) fn new(rom_path: PathBuf) -> Self {
+    /// `rewind_budget` is in bytes; `fast_forward` is the most frames run per
+    /// displayed picture while fast-forwarding.
+    pub(crate) fn new(rom_path: PathBuf, rewind_budget: usize, fast_forward: u32) -> Self {
         Frontend {
-            speed: Speed::new(),
+            speed: Speed::new(fast_forward),
             pacer: Pacer::default(),
-            rewind: RewindBuffer::new(REWIND_BUDGET),
+            rewind: RewindBuffer::new(rewind_budget),
             frames_since_snapshot: 0,
             advance: false,
             rom_path,
@@ -177,7 +178,7 @@ impl Frontend {
         }
     }
 
-    fn show(&mut self, text: String, now: Instant) {
+    pub(crate) fn show(&mut self, text: String, now: Instant) {
         self.message = Some((text, now + MESSAGE_TIME));
     }
 
@@ -229,7 +230,7 @@ mod tests {
     }
 
     fn setup() -> (Frontend, Fake, Instant) {
-        (Frontend::new("none/game.md".into()), Fake::default(), Instant::now())
+        (Frontend::new("none/game.md".into(), 64 << 20, 4), Fake::default(), Instant::now())
     }
 
     #[test]
@@ -282,7 +283,7 @@ mod tests {
     #[test]
     fn slots_save_load_and_report() {
         let dir = TestDir::new("frontend");
-        let mut f = Frontend::new(dir.0.join("game.md"));
+        let mut f = Frontend::new(dir.0.join("game.md"), 64 << 20, 4);
         let (_, mut m, mut now) = setup();
         run_ticks(&mut f, &mut m, &mut now, 10);
         f.select_slot(4, now);
