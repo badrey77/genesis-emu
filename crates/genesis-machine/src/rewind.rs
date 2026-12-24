@@ -42,7 +42,7 @@ impl RewindBuffer {
         }
     }
 
-    #[cfg(test)]
+    /// Number of stored snapshots.
     pub fn len(&self) -> usize {
         self.deltas.len() + usize::from(self.newest.is_some())
     }

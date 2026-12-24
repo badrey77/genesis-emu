@@ -42,16 +42,28 @@ fn codec() -> impl Options {
 }
 
 impl Emulator {
-    /// Serialize the machine. Call between frames.
+    /// Serialize the machine. Panics while a frame is paused by `run_until`;
+    /// `run_frame` never leaves one paused.
     pub fn save_state(&self) -> Vec<u8> {
+        self.try_save_state().expect("save_state")
+    }
+
+    /// Serialize the machine, or fail if a frame is paused part way through:
+    /// snapshots do not record the position within a frame.
+    pub fn try_save_state(&self) -> Result<Vec<u8>, String> {
         // Naming every field makes adding one a compile error here, forcing a
         // decision on whether it belongs in save states.
         let Emulator {
             cpu, bus, line_overrun, z80_debt, frame_count,
+            // Always `None` in a snapshot; checked below.
+            position,
             // Constant, host-side or diagnostic.
             audio: _, audio_enabled: _, wav: _, p1: _, p2: _,
             sram_path: _, debug: _, diag_dump: _, diag_next_dump: _, diag_seq: _,
         } = self;
+        if position.is_some() {
+            return Err("cannot save a state in the middle of a frame".into());
+        }
         let snapshot = SnapshotRef {
             cpu, bus,
             line_overrun: *line_overrun, z80_debt: *z80_debt, frame_count: *frame_count,
@@ -65,10 +77,11 @@ impl Emulator {
         codec().serialize_into(&mut out, &snapshot).expect("writing to a Vec cannot fail");
         let checksum = hash64(&out[HEADER_LEN..]);
         out[HEADER_LEN - 8..HEADER_LEN].copy_from_slice(&checksum.to_le_bytes());
-        out
+        Ok(out)
     }
 
     /// Restore a snapshot from `save_state`. On error the machine is unchanged.
+    /// A paused frame is abandoned; the next run begins the restored frame.
     ///
     /// The framebuffer keeps its current pixels until the next frame is drawn,
     /// or longer for lines the VDP does not draw (display off, interlace).
@@ -96,6 +109,7 @@ impl Emulator {
         self.line_overrun = s.line_overrun;
         self.z80_debt = s.z80_debt;
         self.frame_count = s.frame_count;
+        self.position = None;
         Ok(())
     }
 }
@@ -209,6 +223,95 @@ mod tests {
                 .flat_map(|s| s.to_le_bytes()).collect();
             [hash64(&emu.bus.vdp.framebuffer), hash64(&emu.bus.ram[..]), hash64(&audio)]
         }).collect()
+    }
+
+    /// Pauses after pseudo-random numbers of instructions, now before and now
+    /// after one.
+    struct Slicer { rng: u64, left: u64, mask: u64, before: bool }
+    impl Slicer {
+        fn refill(&mut self) {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            self.left = 1 + (self.rng & self.mask);
+            self.before = self.rng >> 60 & 1 != 0;
+        }
+    }
+    impl crate::Monitor for Slicer {
+        fn pause_before(&mut self, _: &Cpu, _: &SystemBus) -> bool {
+            self.before && self.left == 0
+        }
+        fn pause_after(&mut self, _: &Cpu, _: &SystemBus) -> bool {
+            self.left -= 1;
+            !self.before && self.left == 0
+        }
+    }
+
+    /// Two machines, one run by whole frames and one in slices, must agree on
+    /// complete state, picture and sound after every frame.
+    fn check_slices(rom: &[u8], frames: u64, mask: u64) {
+        let (mut whole, mut sliced) = (boot(rom), boot(rom));
+        whole.wav = Some(Vec::new());
+        sliced.wav = Some(Vec::new());
+        let mut slicer = Slicer { rng: 0x9E37_79B9_7F4A_7C15 ^ mask, left: 0, mask, before: false };
+        let mut pauses = 0u64;
+        for i in 0..frames {
+            let buttons = if i % 40 < 20 { 0x7F } else { 0xF7 };
+            whole.p1.buttons = buttons;
+            sliced.p1.buttons = buttons;
+            let vblank = whole.run_frame();
+            loop {
+                if slicer.left == 0 { slicer.refill(); }
+                match sliced.run_until(&mut slicer) {
+                    crate::RunEnd::Frame { vblank: v } => { assert_eq!(v, vblank); break }
+                    crate::RunEnd::Paused => {
+                        pauses += 1;
+                        assert!(!sliced.between_frames());
+                        assert!(sliced.try_save_state().is_err());
+                        // Input changed mid-frame must wait for the next frame.
+                        sliced.p1.buttons = 0;
+                    }
+                }
+            }
+            assert!(sliced.save_state() == whole.save_state(), "frame {i}");
+            assert!(sliced.bus.vdp.framebuffer == whole.bus.vdp.framebuffer, "frame {i}");
+        }
+        assert!(sliced.wav == whole.wav);
+        assert!(pauses > frames, "{pauses}");
+    }
+
+    #[test]
+    fn slices_equal_whole_frames() {
+        for mask in [0, 15, 1023] { check_slices(&synthetic_rom(false), 60, mask); }
+    }
+
+    #[test]
+    fn slices_equal_whole_frames_on_a_real_rom() {
+        let Some(rom) = real_rom() else { return };
+        check_slices(&rom, 600, 255);
+    }
+
+    #[test]
+    fn frame_can_be_finished_or_abandoned_after_a_pause() {
+        let rom = synthetic_rom(false);
+        let mut a = boot(&rom);
+        run(&mut a, 5);
+        let start = a.save_state();
+        a.run_frame();
+        let end = a.save_state();
+
+        let pause = || Slicer { rng: 1, left: 500, mask: 0, before: false };
+        a.load_state(&start).unwrap();
+        assert_eq!(a.run_until(&mut pause()), crate::RunEnd::Paused);
+        a.run_frame();
+        assert!(a.save_state() == end, "run_frame finishes the paused frame");
+
+        a.load_state(&start).unwrap();
+        a.run_until(&mut pause());
+        a.load_state(&start).unwrap();
+        assert!(a.save_state() == start);
+        a.run_frame();
+        assert!(a.save_state() == end, "loading drops the paused position");
     }
 
     fn check_determinism(rom: &[u8], warmup: u64, frames: u64) {

@@ -20,6 +20,50 @@ impl JoyInput {
     pub fn new() -> Self { JoyInput { buttons: 0xFF, buttons6: 0xFF } }
 }
 
+// ── Watching and pausing the frame loop ────────────────────────────────────────
+
+/// Drives and observes the 68K inside `Emulator::run_until`. The default
+/// methods run at full speed and never pause.
+pub trait Monitor {
+    /// Called before each instruction (or interrupt entry) with interrupts
+    /// already asserted. Return true to pause without executing it.
+    #[inline(always)]
+    fn pause_before(&mut self, _cpu: &Cpu, _bus: &SystemBus) -> bool { false }
+
+    /// Execute one instruction. Must call `cpu.step` exactly once, on `bus` or
+    /// on a wrapper that forwards every access to it.
+    #[inline(always)]
+    fn step(&mut self, cpu: &mut Cpu, bus: &mut SystemBus) -> genesis_core::error::Result<u32> {
+        cpu.step(bus)
+    }
+
+    /// Called after each instruction. Return true to pause.
+    #[inline(always)]
+    fn pause_after(&mut self, _cpu: &Cpu, _bus: &SystemBus) -> bool { false }
+}
+
+/// Runs without watching anything.
+pub struct FreeRun;
+impl Monitor for FreeRun {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The frame is complete; `vblank` tells whether V-blank fired in it.
+    Frame { vblank: bool },
+    /// The monitor paused; the next run continues exactly there.
+    Paused,
+}
+
+/// Where a paused frame continues: always inside the 68K's part of a line,
+/// after that line's VDP step and before its sound.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FramePosition {
+    line: u32,
+    /// 68K cycles already used on this line.
+    line_cycles: u32,
+    vblank: bool,
+}
+
 // ── Emulator state ─────────────────────────────────────────────────────────────
 
 pub struct Emulator {
@@ -32,6 +76,8 @@ pub struct Emulator {
     /// 68K cycles run past the end of the previous scanline.
     pub line_overrun: u32,
     pub frame_count:     u64,
+    /// Set only while a frame is paused part way through.
+    pub(crate) position: Option<FramePosition>,
     pub sram_path: Option<String>,
     // Z80 fractional-cycle accumulator.
     // Exact ratio: Z80_clk / 68K_clk = (master/15) / (master/7) = 7/15.
@@ -74,7 +120,7 @@ impl Emulator {
             cpu, bus, audio,
             p1: JoyInput::new(), p2: JoyInput::new(),
             debug: false,
-            line_overrun: 0, frame_count: 0, sram_path,
+            line_overrun: 0, frame_count: 0, position: None, sram_path,
             z80_debt: 0,
             diag_dump: false,
             diag_next_dump: Instant::now(),
@@ -104,48 +150,39 @@ impl Emulator {
         Ok(())
     }
 
-    /// Run one full frame. Returns true if V-blank fired.
+    /// Run one full frame, or finish the one that is paused. Returns true if
+    /// V-blank fired in it.
     pub fn run_frame(&mut self) -> bool {
-        self.bus.joypad1.buttons  = self.p1.buttons;
-        self.bus.joypad1.buttons6 = self.p1.buttons6;
-        self.bus.joypad2.buttons  = self.p2.buttons;
-        self.bus.joypad2.buttons6 = self.p2.buttons6;
+        matches!(self.run_until(&mut FreeRun), RunEnd::Frame { vblank: true })
+    }
+
+    /// True when the last frame is complete and the next has not begun. Save
+    /// states can only be taken here.
+    pub fn between_frames(&self) -> bool { self.position.is_none() }
+
+    /// Run until the current frame ends or `monitor` pauses. How a frame is cut
+    /// up by pauses has no effect on emulation.
+    pub fn run_until<M: Monitor>(&mut self, monitor: &mut M) -> RunEnd {
+        let mut paused = self.position.take();
+        if paused.is_none() { self.latch_input(); }
 
         let total_lines = self.bus.vdp.total_lines();
-        let mut vblank_fired = false;
+        let first_line = paused.map_or(0, |p| p.line);
+        let mut vblank_fired = paused.is_some_and(|p| p.vblank);
 
-        for line in 0..total_lines {
-            // 1. Advance VDP first so the CPU sees current-scanline status when it runs.
-            //    Previously the CPU ran before step_scanline(), meaning it always read
-            //    the V_BLANK flag one scanline late — breaking every vblank polling loop.
-            // The Z80 gets its VBlank interrupt for exactly one line, whether or
-            // not the 68K's is enabled.
-            self.bus.apu.set_int(self.bus.vdp.scanline == self.bus.vdp.regs.screen_height());
-            let (v_int, h_int) = self.bus.vdp.step_scanline();
-
-            // 2. Deliver interrupts before the CPU executes this line's instructions.
-            if v_int {
-                vblank_fired = true;
-                self.frame_count += 1;
-
-                if self.debug && self.frame_count % 60 == 0 {
-                    self.print_debug();
+        for line in first_line..total_lines {
+            let mut line_cycles = match paused.take() {
+                Some(p) => p.line_cycles,
+                None => {
+                    vblank_fired |= self.begin_line();
+                    self.line_overrun
                 }
+            };
 
-                if self.bus.vdp.regs.raw[1] & 0x20 != 0 {
-                    self.cpu.interrupt(6);
-                }
-            }
-
-            if h_int {
-                self.cpu.interrupt(4); // level 4 = HBlank
-            }
-
-            // 3. Run 68K CPU for this scanline's worth of cycles. A line is
-            //    488 4/7 cycles (master / 7), so each line gets 488 or 489.
+            // Run 68K CPU for this scanline's worth of cycles. A line is
+            // 488 4/7 cycles (master / 7), so each line gets 488 or 489.
             let clocks = line * MASTER_CLOCKS_PER_LINE;
             let cycles_per_line = (clocks + MASTER_CLOCKS_PER_LINE) / 7 - clocks / 7;
-            let mut line_cycles = self.line_overrun;
             while line_cycles < cycles_per_line {
                 // DMA stall: CPU is frozen while a DMA transfer is in progress
                 if self.bus.dma_cycles_remaining > 0 {
@@ -155,7 +192,11 @@ impl Emulator {
                     self.bus.dma_cycles_remaining -= stall;
                     continue;
                 }
-                match self.cpu.step(&mut self.bus) {
+                if monitor.pause_before(&self.cpu, &self.bus) {
+                    self.position = Some(FramePosition { line, line_cycles, vblank: vblank_fired });
+                    return RunEnd::Paused;
+                }
+                match monitor.step(&mut self.cpu, &mut self.bus) {
                     Ok(c) => line_cycles += c,
                     Err(e) => {
                         eprintln!(
@@ -163,16 +204,21 @@ impl Emulator {
                             self.cpu.regs.pc.wrapping_sub(2)
                         );
                         self.cpu.halted = true;
-                        break;
+                        // Give up the rest of the line.
+                        line_cycles = cycles_per_line;
                     }
+                }
+                if monitor.pause_after(&self.cpu, &self.bus) {
+                    self.position = Some(FramePosition { line, line_cycles, vblank: vblank_fired });
+                    return RunEnd::Paused;
                 }
             }
 
             self.line_overrun = line_cycles.saturating_sub(cycles_per_line);
 
-            // 4. Run the Z80 and sound chips for the same line.
-            //    Ratio: Z80_clk/68K_clk = 7/15. Fractional remainder carried
-            //    forward in z80_debt so timing is exact across scanlines.
+            // Run the Z80 and sound chips for the same line.
+            // Ratio: Z80_clk/68K_clk = 7/15. Fractional remainder carried
+            // forward in z80_debt so timing is exact across scanlines.
             self.z80_debt += cycles_per_line * 7;
             let z80_cycles = self.z80_debt / 15;
             self.z80_debt %= 15;
@@ -185,7 +231,47 @@ impl Emulator {
         if self.audio_enabled { self.audio.push_samples(&stereo); }
         if let Some(wav) = &mut self.wav { wav.extend_from_slice(&stereo); }
 
-        vblank_fired
+        RunEnd::Frame { vblank: vblank_fired }
+    }
+
+    /// Hand the players' input to the controllers, once per frame.
+    fn latch_input(&mut self) {
+        self.bus.joypad1.buttons  = self.p1.buttons;
+        self.bus.joypad1.buttons6 = self.p1.buttons6;
+        self.bus.joypad2.buttons  = self.p2.buttons;
+        self.bus.joypad2.buttons6 = self.p2.buttons6;
+    }
+
+    /// Step the VDP into the next line and assert interrupts. Returns true if
+    /// V-blank fired.
+    #[inline(always)]
+    fn begin_line(&mut self) -> bool {
+        // Advance VDP first so the CPU sees current-scanline status when it runs.
+        // Previously the CPU ran before step_scanline(), meaning it always read
+        // the V_BLANK flag one scanline late — breaking every vblank polling loop.
+        // The Z80 gets its VBlank interrupt for exactly one line, whether or
+        // not the 68K's is enabled.
+        self.bus.apu.set_int(self.bus.vdp.scanline == self.bus.vdp.regs.screen_height());
+        let (v_int, h_int) = self.bus.vdp.step_scanline();
+
+        // Deliver interrupts before the CPU executes this line's instructions.
+        if v_int {
+            self.frame_count += 1;
+
+            if self.debug && self.frame_count % 60 == 0 {
+                self.print_debug();
+            }
+
+            if self.bus.vdp.regs.raw[1] & 0x20 != 0 {
+                self.cpu.interrupt(6);
+            }
+        }
+
+        if h_int {
+            self.cpu.interrupt(4); // level 4 = HBlank
+        }
+
+        v_int
     }
 
     pub fn print_debug(&self) {

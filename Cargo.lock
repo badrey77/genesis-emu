@@ -602,10 +602,13 @@ dependencies = [
 name = "genesis-debugger"
 version = "0.1.0"
 dependencies = [
+ "genesis-audio",
  "genesis-core",
  "genesis-cpu",
  "genesis-disasm",
- "thiserror",
+ "genesis-machine",
+ "genesis-vdp",
+ "iz80",
 ]
 
 [[package]]
