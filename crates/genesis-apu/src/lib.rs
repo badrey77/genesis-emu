@@ -278,7 +278,10 @@ impl Apu {
             } else {
                 self.z80.step()
             };
-            self.z80.bus.timers.tick(cycles);
+            if self.z80.bus.timers.tick(cycles) {
+                self.drain_ym_writes(); // in order with what was written before
+                self.ym.csm_key_on();
+            }
             self.advance_audio(cycles);
             elapsed += cycles;
         }
@@ -524,5 +527,31 @@ mod tests {
         };
         let ratio = edges(3_546_895) / edges(NTSC_Z80_CLOCK);
         assert!((ratio - 0.99088).abs() < 0.001, "{ratio}");
+    }
+
+    #[test]
+    fn csm_mode_repeats_the_note_at_the_rate_of_timer_a() {
+        let mut apu = Apu::new();
+        apu.set_sample_rate(48_000);
+        // Channel 3: about 1 kHz from OP4 only, restarted by timer A every
+        // 256 steps, without any write to the key register.
+        for (reg, val) in [
+            (0xA6, 0x24), (0xA2, 0xD3), (0xB2, 7), (0xB6, 0xC0),
+            (0x3E, 1), (0x5E, 31), (0x8E, 0x0F), (0x4E, 0),
+            (0x24, 0xC0), (0x25, 0), (0x27, 0x81),
+        ] {
+            apu.z80.bus.write_z80_space(0x4000, reg);
+            apu.z80.bus.write_z80_space(0x4001, val);
+        }
+        for _ in 0..100 { apu.run(NTSC_Z80_CLOCK / 100); }
+        let left: Vec<f64> = apu.take_audio().into_iter().step_by(2).map(f64::from).collect();
+        // The sound repeats after 256 steps of 144 68K clocks: 230.7 samples.
+        let period = 256.0 * 144.0 * 7.0 / 15.0 / NTSC_Z80_CLOCK as f64 * 48_000.0;
+        let start = |n: f64| (n * period) as usize;
+        let power = |from: usize| left[from..from + 40].iter().map(|v| v * v).sum::<f64>();
+        for n in 1..200 {
+            let (loud, quiet) = (power(start(n as f64) + 1), power(start(n as f64 + 0.75)));
+            assert!(loud > 1e6 && loud > quiet * 20.0, "note {n}: {loud} then {quiet}");
+        }
     }
 }

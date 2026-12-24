@@ -150,11 +150,22 @@ impl Operator {
     }
 
     fn key_on(&mut self) {
-        if self.keyed { return; }
+        if !self.keyed { self.start(); }
         self.keyed = true;
+    }
+
+    /// Start a note, unless one is already held.
+    fn start(&mut self) {
+        if self.keyed || self.held_by_timer() { return; }
         self.phase = 0.0;
         self.ssg_flip = false;
         self.eg = Eg::Attack;
+    }
+
+    /// True during the short key-on that timer A gives in CSM mode: the note
+    /// is held, but not by register 0x28.
+    fn held_by_timer(&self) -> bool {
+        !self.keyed && !matches!(self.eg, Eg::Release | Eg::Off)
     }
 
     fn key_off(&mut self) {
@@ -438,6 +449,10 @@ pub struct Ym2612 {
     /// Channel 3 special mode: OP1-OP3 use `ch3_freqs`, OP4 the channel's own.
     ch3_special: bool,
     ch3_freqs:   [(u16, u8); 3], // (F-number, block) of OP1, OP2, OP3
+    /// Timer A overflowed in CSM mode since the last sample. Not worth a place
+    /// in save states: losing it only shortens one key-on.
+    #[serde(skip)]
+    csm_key_on: bool,
 }
 
 impl Ym2612 {
@@ -451,7 +466,7 @@ impl Ym2612 {
             dac_enable: false, dac_sample: 0,
             lfo_enable: false, lfo_rate: 0, lfo_phase: 0.0,
             freq_latch: 0, ch3_freq_latch: 0,
-            ch3_special: false, ch3_freqs: [(0, 0); 3],
+            ch3_special: false, ch3_freqs: [(0, 0); 3], csm_key_on: false,
         }
     }
 
@@ -495,8 +510,7 @@ impl Ym2612 {
                 if !self.lfo_enable { self.lfo_phase = 0.0; } // held in reset
             }
             // The timer bits of 0x24-0x27 are handled by `Timers`, on the Z80 bus.
-            // CSM (mode 2) selects per-operator pitch too, but its key-on from
-            // timer A is not implemented.
+            // CSM (mode 2) selects per-operator pitch too.
             0x27 if part == 0 => { self.ch3_special = data & 0xC0 != 0; }
             0x28 => {
                 // Key On/Off: data[2:0] = channel (3 unused, 4-6 → ch 3-5)
@@ -569,6 +583,14 @@ impl Ym2612 {
         }
     }
 
+    /// Timer A overflowed in CSM mode: key on all operators of channel 3 that
+    /// are not held already. They are released after one sample, unless the
+    /// timer has overflowed again by then.
+    pub fn csm_key_on(&mut self) {
+        for op in &mut self.channels[2].ops { op.start(); }
+        self.csm_key_on = true;
+    }
+
     /// Generate `n` stereo samples at `host_rate` Hz.
     /// Returns interleaved i16 [L0, R0, L1, R1, …].
     pub fn generate_samples(&mut self, host_rate: u32, n: usize) -> Vec<i16> {
@@ -577,6 +599,12 @@ impl Ym2612 {
 
     /// Generate one stereo sample `[L, R]` at `host_rate` Hz.
     pub fn next_sample(&mut self, host_rate: f64) -> [i16; 2] {
+        if !std::mem::take(&mut self.csm_key_on) {
+            for op in &mut self.channels[2].ops {
+                if op.held_by_timer() { op.key_off(); }
+            }
+        }
+
         // Per-channel amplitude: leave headroom for 8 channels.
         let scale = i16::MAX as f64 / 8.0;
         let (mut l, mut r) = (0.0f64, 0.0f64);
@@ -648,8 +676,11 @@ impl Timers {
         }
     }
 
-    /// Advance by `z80_cycles`.
-    pub fn tick(&mut self, z80_cycles: u32) {
+    /// Advance by `z80_cycles`. Returns true if timer A overflowed in CSM mode,
+    /// which keys on channel 3.
+    #[must_use]
+    pub fn tick(&mut self, z80_cycles: u32) -> bool {
+        let mut csm = false;
         let elapsed = z80_cycles as i64 * 15;
         // Bits 2/3 decide whether an overflow is reported in the status.
         if self.control & 0x01 != 0 {
@@ -657,6 +688,7 @@ impl Timers {
             if self.left_a <= 0 {
                 self.left_a += self.length_a();
                 self.status |= (self.control >> 2) & 1;
+                csm = self.control & 0xC0 == 0x80;
             }
         }
         if self.control & 0x02 != 0 {
@@ -666,6 +698,7 @@ impl Timers {
                 self.status |= (self.control >> 2) & 2;
             }
         }
+        csm
     }
 
     /// Status port value. The busy flag (bit 7) is never set.
@@ -812,13 +845,13 @@ mod tests {
         t.write(0x24, 0xFF);
         t.write(0x25, 0x02); // period 0x3FE → 2 steps = 134.4 Z80 cycles
         t.write(0x27, 0x05); // start A, report overflow
-        t.tick(134);
+        assert!(!t.tick(134));
         assert_eq!(t.status(), 0);
-        t.tick(1);
+        assert!(!t.tick(1));
         assert_eq!(t.status(), 1);
         t.write(0x27, 0x15); // clear flag, keep running (no reload)
         assert_eq!(t.status(), 0);
-        t.tick(134);
+        assert!(!t.tick(134));
         assert_eq!(t.status(), 1);
     }
 
@@ -1187,5 +1220,85 @@ mod tests {
         ym.write(0, 0xA9, 0x67);
         assert_eq!((ym.channels[1].f_number, ym.channels[1].block), (0x145, 5));
         assert_eq!(ym.ch3_freqs[0], (0x267, 6));
+    }
+
+    /// Channel 3 with OP4 audible: instant attack, no decay, given release rate.
+    fn csm_voice(release: u8) -> Ym2612 {
+        let mut ym = Ym2612::new();
+        ym.write(0, 0xA6, 4 << 3 | 2);
+        ym.write(0, 0xA2, 0);
+        ym.write(0, 0xAD, 4 << 3 | 2); // OP1 has a pitch of its own
+        ym.write(0, 0xA9, 0);
+        ym.write(0, 0xB2, 7);
+        for slot in 0..4 {
+            ym.write(0, 0x32 + slot * 4, 1);
+            ym.write(0, 0x52 + slot * 4, 31);
+            ym.write(0, 0x82 + slot * 4, release);
+        }
+        ym.write(0, 0x4E, 0);
+        ym.write(0, 0x27, 0x80);
+        ym
+    }
+
+    #[test]
+    fn csm_overflow_plays_a_note_that_is_released_at_once() {
+        let mut ym = csm_voice(15);
+        assert!(ym.generate_samples(44100, 50).iter().all(|&s| s == 0));
+        ym.csm_key_on();
+        ym.next_sample(HZ);
+        assert!(ym.channels[2].ops.iter().all(|op| op.env == 0.0 && op.eg != Eg::Release));
+        ym.next_sample(HZ);
+        assert!(ym.channels[2].ops.iter().all(|op| op.eg == Eg::Release));
+        assert!(ym.generate_samples(44100, 100).iter().any(|&s| s != 0));
+        ym.generate_samples(44100, 2000);
+        assert!(ym.channels[2].ops.iter().all(|op| op.eg == Eg::Off));
+        assert!([0, 1, 3, 4, 5].iter().all(|&c| ym.channels[c].ops.iter().all(|op| op.eg == Eg::Off)));
+    }
+
+    #[test]
+    fn csm_overflow_leaves_held_notes_alone() {
+        let mut ym = csm_voice(15);
+        ym.write(0, 0x28, 0x82); // OP4 only
+        ym.generate_samples(44100, 10);
+        let phase = ym.channels[2].ops[3].phase;
+        ym.csm_key_on();
+        ym.generate_samples(44100, 2);
+        let ops = &ym.channels[2].ops;
+        assert!(ops[3].phase > phase && ops[3].eg != Eg::Release, "held by the register");
+        assert!(ops[..3].iter().all(|op| op.eg == Eg::Release));
+        // The register can take over a note the timer started.
+        ym.csm_key_on();
+        ym.next_sample(HZ);
+        let phase = ym.channels[2].ops[0].phase;
+        ym.write(0, 0x28, 0x12);
+        ym.generate_samples(44100, 5);
+        assert!(ym.channels[2].ops[0].phase > phase, "not restarted");
+        assert!(ym.channels[2].ops[0].eg != Eg::Release);
+    }
+
+    #[test]
+    fn repeated_csm_overflows_hold_the_note() {
+        let mut ym = csm_voice(15);
+        for n in 1..20 {
+            ym.csm_key_on();
+            ym.next_sample(HZ);
+            let op = &ym.channels[2].ops[3];
+            assert!(op.eg != Eg::Release);
+            let phase = phase_inc(2 << 8, 4, HZ) * n as f64;
+            assert!((op.phase - phase).abs() < 1e-9, "restarted");
+        }
+    }
+
+    #[test]
+    fn timer_a_reports_csm_only_in_mode_2() {
+        for (mode, csm) in [(0x00, false), (0x40, false), (0x80, true), (0xC0, false)] {
+            let mut t = Timers::default();
+            t.write(0x24, 0xFF);
+            t.write(0x25, 0x02);
+            t.write(0x27, mode | 0x01); // the status flag need not be enabled
+            assert!(!t.tick(134));
+            assert_eq!(t.tick(1), csm);
+            assert_eq!(t.status(), 0);
+        }
     }
 }
