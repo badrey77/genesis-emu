@@ -3,6 +3,7 @@
 use super::registers::{VdpRegisters, HScrollMode, VScrollMode, Mode1, Mode4};
 use super::vram::{Vram, Cram, Vsram};
 use super::dma::dma_fill;
+use serde::{Deserialize, Serialize};
 
 const PRIO_BG:          u8 = 0;
 const PRIO_PLANE_B_LO:  u8 = 1;
@@ -14,10 +15,10 @@ const PRIO_SPRITE_HI:   u8 = 6;
 
 // ── Control port state machine ────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum CtrlState { Lo, Hi }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AccessMode { Vram, VramRead, Cram, CramRead, Vsram, VsramRead, Invalid }
 
 // ── Status register bits ──────────────────────────────────────────────────────
@@ -35,6 +36,7 @@ const STATUS_FIFO_EMPTY:u16 = 0x0200;
 
 // ── VDP struct ────────────────────────────────────────────────────────────────
 
+#[derive(Serialize, Deserialize)]
 pub struct Vdp {
     pub regs:    VdpRegisters,
     pub vram:    Vram,
@@ -58,6 +60,8 @@ pub struct Vdp {
     pub h_int_pending: bool,
 
     // Output framebuffer: SCREEN_W × SCREEN_H × RGBA
+    // Pixels are not in save states: the VDP never reads them back.
+    #[serde(skip)]
     pub framebuffer: Vec<u8>,
     screen_w: u32,
     screen_h: u32,
@@ -125,6 +129,15 @@ impl Vdp {
         // Reset H-interrupt counter
         vdp.h_int_counter = vdp.regs.h_int_counter();
         vdp
+    }
+
+    /// Take over what save states leave out from the VDP being replaced.
+    pub fn keep_host_state(&mut self, old: &mut Vdp) {
+        self.framebuffer = std::mem::take(&mut old.framebuffer);
+        // Derived again so that a malformed state cannot ask for a huge buffer.
+        self.screen_w = self.regs.screen_width();
+        self.screen_h = self.regs.screen_height();
+        self.framebuffer.resize(self.screen_w as usize * self.screen_h as usize * 4, 0);
     }
 
     // ── Port interface ────────────────────────────────────────────────────────

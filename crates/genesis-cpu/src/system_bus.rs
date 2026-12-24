@@ -10,6 +10,7 @@ use genesis_core::{
 use genesis_vdp::render::Vdp;
 use genesis_vdp::dma::{DmaTarget, dma_transfer};
 use genesis_apu::Apu;
+use serde::{Deserialize, Serialize};
 
 // ── 3/6-button joypad ─────────────────────────────────────────────────────────
 
@@ -25,6 +26,7 @@ const TH_TIMEOUT_CLOCKS: u32 = 6000;
 ///
 /// `buttons6` bit layout (active-low, 6-button extras):
 ///   bit 0 = Z     bit 1 = Y     bit 2 = X       bit 3 = Mode
+#[derive(Serialize, Deserialize)]
 pub struct Joypad {
     pub buttons:  u8,
     pub buttons6: u8,
@@ -102,8 +104,11 @@ impl Joypad {
 
 // ── System bus ────────────────────────────────────────────────────────────────
 
+#[derive(Serialize, Deserialize)]
 pub struct SystemBus {
+    #[serde(skip)]
     pub rom:     Rom,
+    #[serde(with = "genesis_core::state::bytes")]
     pub ram:     Box<[u8; 0x10000]>,
     pub vdp:     Vdp,
     pub apu:     Apu,
@@ -111,6 +116,7 @@ pub struct SystemBus {
     pub joypad2: Joypad,
     pub io_ctrl: [u8; 3],
     // Battery-backed SRAM
+    #[serde(with = "genesis_core::state::bytes")]
     pub sram:        Vec<u8>,
     sram_present:    bool,
     sram_start:      u32,
@@ -173,6 +179,15 @@ impl SystemBus {
             tmss_reg: 0,
             version_byte,
         }
+    }
+
+    /// Replace the emulated state with a deserialized one, keeping what save
+    /// states leave out: the ROM, output sample rate and framebuffer pixels.
+    pub fn restore(&mut self, mut state: SystemBus) {
+        std::mem::swap(&mut state.rom, &mut self.rom);
+        state.vdp.keep_host_state(&mut self.vdp);
+        state.apu.keep_host_state(&mut self.apu);
+        *self = state;
     }
 
     /// Save battery SRAM to a file (no-op if this ROM has no SRAM).

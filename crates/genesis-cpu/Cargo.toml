@@ -9,8 +9,8 @@ genesis-core = { path = "../genesis-core" }
 genesis-apu = { path = "../genesis-apu" }
 thiserror = { workspace = true }
 bitflags = { workspace = true }
+serde = { workspace = true }
 
 [dev-dependencies]
-serde = { workspace = true }
 serde_json = { workspace = true }
 flate2 = "1"

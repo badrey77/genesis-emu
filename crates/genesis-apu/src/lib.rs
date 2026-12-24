@@ -18,6 +18,7 @@ pub use ym2612::Ym2612;
 
 use std::sync::Arc;
 use iz80::{Cpu, Machine};
+use serde::{Deserialize, Serialize};
 
 /// Z80 clock, NTSC (master clock / 15).
 const Z80_CLOCK: u32 = 3_579_545;
@@ -25,8 +26,10 @@ const Z80_CLOCK: u32 = 3_579_545;
 // ── Z80 bus ───────────────────────────────────────────────────────────────────
 
 /// The Z80's view of its address space.
+#[derive(Serialize, Deserialize)]
 pub struct Z80Bus {
     /// 8 KB of Z80-local RAM (addresses 0x0000–0x1FFF, mirrored to 0x3FFF)
+    #[serde(with = "genesis_core::state::bytes")]
     pub ram: Box<[u8; 0x2000]>,
 
     /// 9-bit bank register: selects a 32 KB window into the 68K address space
@@ -34,6 +37,7 @@ pub struct Z80Bus {
     bank_addr: u16,
 
     /// Cartridge ROM, read through the bank window.
+    #[serde(skip)]
     pub cart: Arc<[u8]>,
 
     /// YM2612 timers; live here so status reads see them cycle by cycle.
@@ -141,7 +145,25 @@ impl Machine for Z80Bus {
 
 // ── Z80 CPU wrapper ───────────────────────────────────────────────────────────
 
+/// Save-state form of the Z80 core, using iz80's own complete serialization.
+mod z80_core {
+    use serde::{de::Error, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(cpu: &iz80::Cpu, s: S) -> Result<S::Ok, S::Error> {
+        genesis_core::state::bytes::serialize(&cpu.serialize(), s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<iz80::Cpu, D::Error> {
+        let data: Vec<u8> = genesis_core::state::bytes::deserialize(d)?;
+        let mut cpu = iz80::Cpu::new();
+        cpu.deserialize(&data).map_err(D::Error::custom)?;
+        Ok(cpu)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Z80 {
+    #[serde(with = "z80_core")]
     pub cpu: Cpu,
     pub bus: Z80Bus,
     /// Level of the /INT line (the VDP holds it for one scanline per VBlank).
@@ -189,6 +211,7 @@ impl Default for Z80 {
 // ── Top-level APU ─────────────────────────────────────────────────────────────
 
 /// Owns the Z80, PSG, and YM2612.
+#[derive(Serialize, Deserialize)]
 pub struct Apu {
     pub z80:    Z80,
     pub psg:    Psg,
@@ -197,12 +220,14 @@ pub struct Apu {
     pub bus_req:  bool,
     /// True while the 68K is holding the Z80 in reset.
     pub in_reset: bool,
+    #[serde(skip)]
     sample_rate: u32,
     /// Cycles already run beyond what `run` was asked for.
     overrun: u32,
     /// Progress towards the next output sample, in units of 1/sample_rate cycles.
     sample_clock: u32,
     /// Interleaved stereo output not yet collected by `take_audio`.
+    #[serde(skip)]
     audio: Vec<i16>,
 }
 
@@ -221,6 +246,13 @@ impl Apu {
         };
         apu.z80.reset();
         apu
+    }
+
+    /// Take over what save states leave out from the APU being replaced.
+    /// Uncollected output is dropped.
+    pub fn keep_host_state(&mut self, old: &mut Apu) {
+        self.sample_rate = old.sample_rate;
+        self.z80.bus.cart = old.z80.bus.cart.clone();
     }
 
     /// Set the output sample rate in Hz.

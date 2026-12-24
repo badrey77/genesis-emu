@@ -23,6 +23,8 @@
 //! # Volume (attenuation)
 //!   4-bit level; 0 = full volume, 15 = muted.  Each step is 2 dB of attenuation.
 
+use serde::{Deserialize, Serialize};
+
 /// SN76489 internal clock: master clock / 16.
 const PSG_CLOCK: f64 = 3_579_545.0 / 16.0; // ≈ 223,722 Hz
 
@@ -35,6 +37,7 @@ const VOLUME: [i16; 16] = [
 ];
 
 /// SN76489 PSG state.
+#[derive(Serialize, Deserialize)]
 pub struct Psg {
     // ── Tone channels 0–2 ─────────────────────────────────────────────────────
     /// 10-bit period register N; frequency = PSG_CLOCK / (2 × N).
