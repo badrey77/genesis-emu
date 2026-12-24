@@ -1,0 +1,259 @@
+//! The emulated machine: owns the CPU and bus and runs whole frames.
+
+use std::time::{Duration, Instant};
+
+use genesis_audio::AudioOut;
+use genesis_core::rom::Rom;
+use genesis_cpu::{cpu::Cpu, system_bus::SystemBus};
+
+use crate::output::save_png_from_rgba_fb;
+
+// ── Input state ────────────────────────────────────────────────────────────────
+
+pub(crate) struct JoyInput {
+    pub(crate) buttons:  u8,  // active-low: bit0=Up,1=Down,2=Left,3=Right,4=B,5=C,6=A,7=Start
+    pub(crate) buttons6: u8,  // active-low extras: bit0=Z,1=Y,2=X,3=Mode
+}
+
+impl JoyInput {
+    pub(crate) fn new() -> Self { JoyInput { buttons: 0xFF, buttons6: 0xFF } }
+}
+
+// ── Emulator state ─────────────────────────────────────────────────────────────
+
+pub(crate) struct Emulator {
+    pub(crate) cpu:   Cpu,
+    pub(crate) bus:   SystemBus,
+    pub(crate) audio: Box<dyn AudioOut>,
+    pub(crate) p1:    JoyInput,
+    pub(crate) p2:    JoyInput,
+    pub(crate) debug: bool,
+    pub(crate) cycles_per_line: u32,
+    /// 68K cycles run past the end of the previous scanline.
+    pub(crate) line_overrun: u32,
+    pub(crate) frame_count:     u64,
+    pub(crate) sram_path: Option<String>,
+    // Z80 fractional-cycle accumulator.
+    // Exact ratio: Z80_clk / 68K_clk = (master/15) / (master/7) = 7/15.
+    // Stored in units of 1/15 68K cycles to avoid floating-point.
+    pub(crate) z80_debt: u32,
+
+    pub(crate) diag_dump: bool,
+    pub(crate) diag_next_dump: Instant,
+    pub(crate) diag_seq: u64,
+
+    /// Captured audio when `--wav` is given in trace mode.
+    pub(crate) wav: Option<Vec<i16>>,
+
+    /// When false, generated audio is discarded instead of played.
+    pub(crate) audio_enabled: bool,
+}
+
+impl Drop for Emulator {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.sram_path {
+            let _ = self.bus.save_sram(path);
+        }
+    }
+}
+
+impl Emulator {
+    pub(crate) fn new(
+        rom_bytes: &[u8],
+        sram_path: Option<String>,
+        audio: Box<dyn AudioOut>,
+    ) -> Result<Self, String> {
+        let rom = Rom::load(rom_bytes).map_err(|e| e.to_string())?;
+        let mut bus = SystemBus::new(rom);
+        if let Some(ref path) = sram_path {
+            bus.load_sram(path);
+        }
+        bus.apu.set_sample_rate(audio.sample_rate());
+        let cpu = Cpu::new(&mut bus).map_err(|e| e.to_string())?;
+        let cycles_per_line = 488;
+        Ok(Emulator {
+            cpu, bus, audio,
+            p1: JoyInput::new(), p2: JoyInput::new(),
+            debug: false,
+            cycles_per_line, line_overrun: 0, frame_count: 0, sram_path,
+            z80_debt: 0,
+            diag_dump: false,
+            diag_next_dump: Instant::now(),
+            diag_seq: 0,
+            wav: None,
+            audio_enabled: true,
+        })
+    }
+
+    /// Real-time length of one frame at normal speed.
+    pub(crate) fn frame_duration(&self) -> Duration {
+        Duration::from_nanos(1_000_000_000 / 60)
+    }
+
+    /// Run one full frame. Returns true if V-blank fired.
+    pub(crate) fn run_frame(&mut self) -> bool {
+        self.bus.joypad1.buttons  = self.p1.buttons;
+        self.bus.joypad1.buttons6 = self.p1.buttons6;
+        self.bus.joypad2.buttons  = self.p2.buttons;
+        self.bus.joypad2.buttons6 = self.p2.buttons6;
+
+        let total_lines = self.bus.vdp.regs.total_lines();
+        let mut vblank_fired = false;
+
+        for _line in 0..total_lines {
+            // 1. Advance VDP first so the CPU sees current-scanline status when it runs.
+            //    Previously the CPU ran before step_scanline(), meaning it always read
+            //    the V_BLANK flag one scanline late — breaking every vblank polling loop.
+            // The Z80 gets its VBlank interrupt for exactly one line, whether or
+            // not the 68K's is enabled.
+            self.bus.apu.set_int(self.bus.vdp.scanline == self.bus.vdp.regs.screen_height());
+            let (v_int, h_int) = self.bus.vdp.step_scanline();
+
+            // 2. Deliver interrupts before the CPU executes this line's instructions.
+            if v_int {
+                vblank_fired = true;
+                self.frame_count += 1;
+
+                if self.debug && self.frame_count % 60 == 0 {
+                    self.print_debug();
+                }
+
+                if self.bus.vdp.regs.raw[1] & 0x20 != 0 {
+                    self.cpu.interrupt(6);
+                }
+            }
+
+            if h_int {
+                self.cpu.interrupt(4); // level 4 = HBlank
+            }
+
+            // 3. Run 68K CPU for this scanline's worth of cycles.
+            let mut line_cycles = self.line_overrun;
+            while line_cycles < self.cycles_per_line {
+                // DMA stall: CPU is frozen while a DMA transfer is in progress
+                if self.bus.dma_cycles_remaining > 0 {
+                    let stall = self.bus.dma_cycles_remaining
+                        .min(self.cycles_per_line - line_cycles);
+                    line_cycles += stall;
+                    self.bus.dma_cycles_remaining -= stall;
+                    continue;
+                }
+                match self.cpu.step(&mut self.bus) {
+                    Ok(c) => line_cycles += c,
+                    Err(e) => {
+                        eprintln!(
+                            "[CPU ERROR] PC=${:06X}: {e}",
+                            self.cpu.regs.pc.wrapping_sub(2)
+                        );
+                        self.cpu.halted = true;
+                        break;
+                    }
+                }
+            }
+
+            self.line_overrun = line_cycles.saturating_sub(self.cycles_per_line);
+
+            // 4. Run the Z80 and sound chips for the same line.
+            //    Ratio: Z80_clk/68K_clk = 7/15. Fractional remainder carried
+            //    forward in z80_debt so timing is exact across scanlines.
+            self.z80_debt += self.cycles_per_line * 7;
+            let z80_cycles = self.z80_debt / 15;
+            self.z80_debt %= 15;
+            self.bus.apu.run(z80_cycles);
+            self.bus.joypad1.tick(z80_cycles);
+            self.bus.joypad2.tick(z80_cycles);
+        }
+
+        let stereo = self.bus.apu.take_audio();
+        if self.audio_enabled { self.audio.push_samples(&stereo); }
+        if let Some(wav) = &mut self.wav { wav.extend_from_slice(&stereo); }
+
+        vblank_fired
+    }
+
+    pub(crate) fn print_debug(&self) {
+        let r = &self.cpu.regs;
+        println!("--- Frame {} ---", self.frame_count);
+        println!("  PC={:06X}  D0={:08X}  D1={:08X}  A0={:08X}",
+            r.pc, r.d[0], r.d[1], r.a[0]);
+        println!("  VDP scanline={}  display={}",
+            self.bus.vdp.scanline,
+            self.bus.vdp.regs.display_enabled());
+    }
+
+    pub(crate) fn save_screenshot(&self, path: &str) {
+        let w = self.bus.vdp.screen_width() as usize;
+        let h = self.bus.vdp.screen_height() as usize;
+        let fb = &self.bus.vdp.framebuffer;
+        let out = format!("P6\n{w} {h}\n255\n");
+        let mut bytes = out.into_bytes();
+        for i in 0..w * h {
+            bytes.push(fb[i * 4]);
+            bytes.push(fb[i * 4 + 1]);
+            bytes.push(fb[i * 4 + 2]);
+        }
+        if let Err(e) = std::fs::write(path, &bytes) {
+            eprintln!("Screenshot failed: {e}");
+        } else {
+            println!("Screenshot saved to {path}");
+        }
+    }
+
+    pub(crate) fn save_png(&self, path: &str) {
+        let w = self.bus.vdp.screen_width() as u32;
+        let h = self.bus.vdp.screen_height() as u32;
+        save_png_from_rgba_fb(path, &self.bus.vdp.framebuffer, w, h);
+    }
+
+    pub(crate) fn save_bmp(&self, path: &str) {
+        let w = self.bus.vdp.screen_width() as u32;
+        let h = self.bus.vdp.screen_height() as u32;
+        let fb = &self.bus.vdp.framebuffer;
+
+        // BMP rows are padded to a multiple of 4 bytes, stored bottom-to-top, BGR.
+        let row_bytes = (w * 3 + 3) & !3;
+        let pixel_data_size = row_bytes * h;
+        let file_size = 54 + pixel_data_size;
+
+        let mut bmp = Vec::with_capacity(file_size as usize);
+
+        // File header (14 bytes)
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u16.to_le_bytes()); // reserved1
+        bmp.extend_from_slice(&0u16.to_le_bytes()); // reserved2
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel data offset
+
+        // DIB header / BITMAPINFOHEADER (40 bytes)
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // header size
+        bmp.extend_from_slice(&w.to_le_bytes());
+        bmp.extend_from_slice(&h.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());  // color planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bits per pixel
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // compression (none)
+        bmp.extend_from_slice(&pixel_data_size.to_le_bytes());
+        bmp.extend_from_slice(&2835u32.to_le_bytes()); // h-res (72 dpi)
+        bmp.extend_from_slice(&2835u32.to_le_bytes()); // v-res
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // colors in table
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // important colors
+
+        // Pixel data: bottom row first, BGR, padded
+        for row in (0..h).rev() {
+            let mut col_bytes = 0u32;
+            for col in 0..w {
+                let i = (row * w + col) as usize;
+                bmp.push(fb[i * 4 + 2]); // B
+                bmp.push(fb[i * 4 + 1]); // G
+                bmp.push(fb[i * 4]);     // R
+                col_bytes += 3;
+            }
+            while col_bytes % 4 != 0 { bmp.push(0); col_bytes += 1; }
+        }
+
+        if let Err(e) = std::fs::write(path, &bmp) {
+            eprintln!("BMP save failed: {e}");
+        } else {
+            println!("BMP saved to {path}");
+        }
+    }
+}
