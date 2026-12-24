@@ -230,6 +230,24 @@ impl SystemBus {
 
     fn ram_offset(addr: u32) -> usize { (addr & 0xFFFF) as usize }
 
+    fn is_ram(addr: u32) -> bool { addr & 0xFF_0000 == 0xFF_0000 }
+
+    /// The word at even `addr` when it is plain RAM or cartridge ROM, which is
+    /// nearly every access. Anything else, SRAM included, takes the long way.
+    #[inline(always)]
+    fn memory_word(&self, addr: u32) -> Option<u16> {
+        if addr < 0x40_0000 {
+            if self.sram_present && addr + 1 >= self.sram_start && addr <= self.sram_end { return None; }
+            let bytes = self.rom.data.get(addr as usize..addr as usize + 2)?;
+            Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+        } else if Self::is_ram(addr) {
+            let a = Self::ram_offset(addr);
+            Some(u16::from_be_bytes([self.ram[a], self.ram[a | 1]]))
+        } else {
+            None
+        }
+    }
+
     /// Execute a pending 68K→VDP DMA transfer using ROM/RAM as source.
     /// Sets `dma_cycles_remaining` so `run_frame` can stall the CPU.
     pub fn execute_dma(&mut self) {
@@ -280,6 +298,7 @@ impl SystemBus {
 
 impl Bus for SystemBus {
     fn read_byte(&mut self, addr: u32) -> Result<u8> {
+        if Self::is_ram(addr) { return Ok(self.ram[Self::ram_offset(addr)]); }
         match region::decode(addr) {
             Region::Rom => {
                 // SRAM overlaps the ROM region at sram_start..=sram_end
@@ -337,6 +356,10 @@ impl Bus for SystemBus {
     }
 
     fn write_byte(&mut self, addr: u32, val: u8) -> Result<()> {
+        if Self::is_ram(addr) {
+            self.ram[Self::ram_offset(addr)] = val;
+            return Ok(());
+        }
         match region::decode(addr) {
             Region::Rom => {
                 if self.sram_present && addr >= self.sram_start && addr <= self.sram_end {
@@ -429,6 +452,7 @@ impl Bus for SystemBus {
                 format!("alignment: odd word read at {addr:#010X}")
             ));
         }
+        if let Some(word) = self.memory_word(addr) { return Ok(word); }
         match region::decode(addr) {
             Region::Vdp => {
                 let port = addr & 0x1F;
@@ -455,6 +479,11 @@ impl Bus for SystemBus {
             return Err(GenesisError::Bus(
                 format!("alignment: odd word write at {addr:#010X}")
             ));
+        }
+        if Self::is_ram(addr) {
+            let a = Self::ram_offset(addr);
+            [self.ram[a], self.ram[a | 1]] = val.to_be_bytes();
+            return Ok(());
         }
         match region::decode(addr) {
             Region::Vdp => {
@@ -541,6 +570,37 @@ mod tests {
         let mut bus = make_bus();
         bus.write_word(0xFF0000, 0x1234).unwrap();
         assert_eq!(bus.read_word(0xFF0000).unwrap(), 0x1234);
+    }
+
+    /// Word access has shortcuts; it must agree with two byte accesses.
+    #[test]
+    fn words_agree_with_bytes_everywhere() {
+        let mut raw = vec![0u8; 0x1000];
+        for (i, b) in raw.iter_mut().enumerate() { *b = (i * 7 + (i >> 8)) as u8; }
+        raw[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        raw[0x1B0..0x1B2].copy_from_slice(b"RA");
+        // SRAM starts and ends in the middle of a word, inside the ROM.
+        raw[0x1B4..0x1B8].copy_from_slice(&0x0801u32.to_be_bytes());
+        raw[0x1B8..0x1BC].copy_from_slice(&0x0810u32.to_be_bytes());
+        for sram in [true, false] {
+            if !sram { raw[0x1B0] = 0; }
+            let mut bus = SystemBus::new(Rom::load(&raw).unwrap());
+            for (i, b) in bus.sram.iter_mut().enumerate() { *b = 0xE0 + i as u8; }
+            // ROM and its end, the end of the ROM area, RAM and its mirrors
+            // through ignored address bits, and Z80 RAM.
+            let ranges = [0..0x1100, 0x3F_FFF0..0x40_0010, 0xFE_FFF0..0xFF_0010, 0xFF_FFF0..0x100_0010,
+                          0xA0_0000..0xA0_0010, 0x1FF_FFF0..0x200_0010];
+            for addr in ranges.clone().into_iter().flatten().step_by(2) {
+                bus.write_word(addr, 0x1234 ^ addr as u16).unwrap();
+                let bytes = [bus.read_byte(addr).unwrap(), bus.read_byte(addr + 1).unwrap()];
+                assert_eq!(bus.read_word(addr).unwrap(), u16::from_be_bytes(bytes), "{addr:06X}");
+                bus.write_byte(addr, 0x56).unwrap();
+                let bytes = [bus.read_byte(addr).unwrap(), bus.read_byte(addr + 1).unwrap()];
+                assert_eq!(bus.read_word(addr).unwrap(), u16::from_be_bytes(bytes), "{addr:06X}");
+            }
+            assert_eq!(bus.read_word(0xFF_FFF0).unwrap(), 0x5600 | (0x34 ^ 0xF0), "RAM was written");
+            assert_eq!(bus.read_word(0x0820).unwrap(), u16::from_be_bytes([raw[0x820], raw[0x821]]));
+        }
     }
 
     #[test]
