@@ -10,5 +10,8 @@ path = "src/main.rs"
 [dependencies]
 genesis-core = { path = "../genesis-core" }
 genesis-cpu = { path = "../genesis-cpu" }
+genesis-vdp = { path = "../genesis-vdp" }
+genesis-audio = { path = "../genesis-audio" }
+genesis-machine = { path = "../genesis-machine" }
 genesis-disasm = { path = "../genesis-disasm" }
-thiserror = { workspace = true }
+iz80 = "0.5.1"
