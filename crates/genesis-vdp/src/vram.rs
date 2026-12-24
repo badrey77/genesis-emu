@@ -101,11 +101,11 @@ impl Default for Vsram {
 
 impl Vsram {
     pub fn write_word(&mut self, addr: u8, val: u16) {
-        let idx = (addr >> 1) as usize % 40;
-        self.0[idx] = val;
+        // The port addresses 64 words, of which the last 24 do not exist.
+        if let Some(entry) = self.0.get_mut((addr >> 1 & 0x3F) as usize) { *entry = val; }
     }
     pub fn read_word(&self, addr: u8) -> u16 {
-        self.0[(addr >> 1) as usize % 40]
+        self.0.get((addr >> 1 & 0x3F) as usize).copied().unwrap_or(0)
     }
     /// Get v-scroll for a given 2-cell column pair (plane A = even, plane B = odd idx)
     pub fn get(&self, plane_b: bool, col2: usize) -> u16 {

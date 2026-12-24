@@ -324,6 +324,7 @@ impl SystemBus {
             &mut self.vdp.vram,
             &mut self.vdp.cram,
             &mut self.vdp.vsram,
+            &mut self.vdp.fifo,
             target,
             vram_addr,
             auto_inc,

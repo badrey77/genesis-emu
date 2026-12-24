@@ -9,6 +9,23 @@ use super::registers::VdpRegisters;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaTarget { Vram, Cram, Vsram }
 
+/// The last four words written to the data port, by the CPU or by DMA.
+#[derive(Default)]
+pub struct Fifo {
+    words: [u16; 4],
+    /// Where the next word goes, which is where the oldest one is.
+    next: usize,
+}
+
+impl Fifo {
+    pub fn push(&mut self, word: u16) {
+        self.words[self.next] = word;
+        self.next = (self.next + 1) & 3;
+    }
+    fn oldest(&self) -> u16 { self.words[self.next] }
+    fn newest(&self) -> u16 { self.words[(self.next + 3) & 3] }
+}
+
 /// Execute a DMA transfer given bus access to ROM/RAM bytes.
 /// `bus_read`: closure to read a byte from the 68K address space.
 /// Returns number of bytes transferred.
@@ -17,6 +34,7 @@ pub fn dma_transfer<F>(
     vram: &mut Vram,
     cram: &mut Cram,
     vsram: &mut Vsram,
+    fifo: &mut Fifo,
     target: DmaTarget,
     mut vram_addr: u16,
     auto_inc: u8,
@@ -39,6 +57,7 @@ where
                 let hi = bus_read(src)     as u16;
                 let lo = bus_read(src + 1) as u16;
                 let word = (hi << 8) | lo;
+                fifo.push(word);
                 write_vdp_word(vram, cram, vsram, target, vram_addr, word);
                 vram_addr = vram_addr.wrapping_add(auto_inc as u16);
                 src = src.wrapping_add(2);
@@ -75,31 +94,41 @@ where
     transferred
 }
 
-/// VRAM fill with a specific fill byte, after the word that starts it has been
-/// written to `vram_addr`. Each byte goes to the other half of the word it is
-/// addressed to, which shows when the increment is 2: Thunder Force IV fills
-/// the two halves of its tile map entries separately. Returns the address
-/// after the fill.
+/// Fill, after the word that starts it has been written like any other.
+/// `addr` is the address after that word; the result is the one after the fill.
+///
+/// In VRAM the fill writes the high byte of that word, each time to the other
+/// half of the word it is addressed to. That shows when the increment is 2:
+/// Thunder Force IV fills the two halves of its tile map entries separately.
+///
+/// CRAM and VSRAM get whole words, but of the oldest word in the FIFO, not the
+/// one that starts the fill. Without a valid `target` nothing is written.
 pub fn dma_fill(
     regs: &mut VdpRegisters,
     vram: &mut Vram,
-    mut vram_addr: u16,
-    auto_inc: u8,
-    fill_byte: u8,
+    cram: &mut Cram,
+    vsram: &mut Vsram,
+    fifo: &Fifo,
+    target: Option<DmaTarget>,
+    mut addr: u16,
 ) -> u16 {
     let mut length = regs.dma_length();
     if length == 0 { length = 0x10000; }
+    let inc = regs.auto_inc() as u16;
 
-    vram_addr = vram_addr.wrapping_add(auto_inc as u16);
     for _ in 0..length {
-        vram.write_byte(vram_addr ^ 1, fill_byte);
-        vram_addr = vram_addr.wrapping_add(auto_inc as u16);
+        match target {
+            Some(DmaTarget::Vram) => vram.write_byte(addr ^ 1, (fifo.newest() >> 8) as u8),
+            Some(target) => write_vdp_word(vram, cram, vsram, target, addr, fifo.oldest()),
+            None => {}
+        }
+        addr = addr.wrapping_add(inc);
     }
 
     regs.raw[19] = 0;
     regs.raw[20] = 0;
 
-    vram_addr
+    addr
 }
 
 fn write_vdp_word(
@@ -139,7 +168,7 @@ mod tests {
         // Source bytes: 0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88
         let src_data = [0x11u8,0x22,0x33,0x44,0x55,0x66,0x77,0x88];
         let n = dma_transfer(
-            &mut regs, &mut vram, &mut cram, &mut vsram,
+            &mut regs, &mut vram, &mut cram, &mut vsram, &mut Fifo::default(),
             DmaTarget::Vram, 0x0000, 2,
             |addr| src_data[addr as usize],
         );
@@ -157,7 +186,7 @@ mod tests {
         let mut cram  = Cram::default();
         let mut vsram = Vsram::default();
         let n = dma_transfer(
-            &mut regs, &mut vram, &mut cram, &mut vsram,
+            &mut regs, &mut vram, &mut cram, &mut vsram, &mut Fifo::default(),
             DmaTarget::Vram, 0x0000, 2,
             |_| 0xAB,
         );
@@ -170,7 +199,7 @@ mod tests {
         let mut vram  = Vram::default();
         let mut cram  = Cram::default();
         let mut vsram = Vsram::default();
-        dma_transfer(&mut regs, &mut vram, &mut cram, &mut vsram,
+        dma_transfer(&mut regs, &mut vram, &mut cram, &mut vsram, &mut Fifo::default(),
             DmaTarget::Vram, 0x0000, 2, |_| 0);
         assert_eq!(regs.dma_length(), 0);
     }
@@ -194,46 +223,12 @@ mod tests {
         vram.write_byte(0x1002, 0xCC);
         vram.write_byte(0x1003, 0xDD);
 
-        dma_transfer(&mut regs, &mut vram, &mut cram, &mut vsram,
+        dma_transfer(&mut regs, &mut vram, &mut cram, &mut vsram, &mut Fifo::default(),
             DmaTarget::Vram, 0x2000, 1, |_| 0);
 
         assert_eq!(vram.read_byte(0x2000), 0xAA);
         assert_eq!(vram.read_byte(0x2001), 0xBB);
         assert_eq!(vram.read_byte(0x2002), 0xCC);
         assert_eq!(vram.read_byte(0x2003), 0xDD);
-    }
-
-    /// Fill as a game does, over VRAM holding 0x11, and return the first bytes.
-    fn filled(addr: u16, inc: u8, length: u8, word: u16) -> (Vec<u8>, u16) {
-        let mut regs = VdpRegisters::default();
-        regs.raw[19] = length;
-        let mut vram = Vram::default();
-        for i in 0..32 { vram.write_byte(i, 0x11); }
-        vram.write_word(addr, word);
-        let end = dma_fill(&mut regs, &mut vram, addr, inc, (word >> 8) as u8);
-        assert_eq!(regs.dma_length(), 0);
-        ((0..12).map(|i| vram.read_byte(i)).collect(), end)
-    }
-
-    #[test]
-    fn dma_fill_covers_a_range() {
-        // Games ask for one byte less than the size.
-        let (bytes, end) = filled(0, 1, 7, 0xABAB);
-        assert_eq!(bytes, [0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0x11, 0x11, 0x11, 0x11]);
-        assert_eq!(end, 8);
-    }
-
-    #[test]
-    fn dma_fill_by_words_writes_the_other_half() {
-        let (bytes, end) = filled(0, 2, 3, 0xABCD);
-        assert_eq!(bytes, [0xAB, 0xCD, 0x11, 0xAB, 0x11, 0xAB, 0x11, 0xAB, 0x11, 0x11, 0x11, 0x11]);
-        assert_eq!(end, 8);
-    }
-
-    #[test]
-    fn dma_fill_length_zero_means_65536() {
-        let mut vram = Vram::default();
-        dma_fill(&mut VdpRegisters::default(), &mut vram, 0, 1, 0xFF);
-        assert!((0..=0xFFFF).all(|i| vram.read_byte(i) == 0xFF));
     }
 }

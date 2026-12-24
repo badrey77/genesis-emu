@@ -2,7 +2,7 @@
 
 use super::registers::{VdpRegisters, HScrollMode, VScrollMode, Mode1, Mode4};
 use super::vram::{Vram, Cram, Vsram};
-use super::dma::dma_fill;
+use super::dma::{dma_fill, DmaTarget, Fifo};
 use serde::{Deserialize, Serialize};
 
 const PRIO_PLANE_B_LO:  u8 = 1;
@@ -88,6 +88,10 @@ pub struct Vdp {
 
     // FIFO: 4-entry write buffer between CPU and VDP memory
     fifo_count: u8,
+    /// What was written last. Only fills of CRAM and VSRAM read more of it than
+    /// they have just written, so save states do without it.
+    #[serde(skip)]
+    pub fifo: Fifo,
 }
 
 impl Default for Vdp {
@@ -183,6 +187,7 @@ impl Vdp {
             screen_h,
             status: STATUS_FIFO_EMPTY,
             fifo_count: 0,
+            fifo: Fifo::default(),
         };
         // Reset H-interrupt counter
         vdp.h_int_counter = vdp.regs.h_int_counter();
@@ -335,10 +340,11 @@ impl Vdp {
 
         self.access_mode = match code & 0x1F {  // mask out DMA bit
             0x00 => AccessMode::VramRead,
-            0x01 => AccessMode::Vram,
-            0x03 => AccessMode::Cram,
+            // Writes ignore CD4.
+            0x01 | 0x11 => AccessMode::Vram,
+            0x03 | 0x13 => AccessMode::Cram,
             0x04 => AccessMode::VsramRead,
-            0x05 => AccessMode::Vsram,
+            0x05 | 0x15 => AccessMode::Vsram,
             0x08 => AccessMode::CramRead,
             _    => AccessMode::Invalid,
         };
@@ -357,17 +363,7 @@ impl Vdp {
     pub fn write_data(&mut self, val: u16) {
         self.ctrl_state = CtrlState::Lo;
 
-        if self.dma_fill_pending {
-            // DMA fill: write the word, then fill from high byte
-            self.dma_fill_pending = false;
-            let fill_byte = (val >> 8) as u8;
-            self.vram.write_word(self.vram_addr, val);
-            let inc = self.regs.auto_inc();
-            let addr = self.vram_addr;
-            self.vram_addr = dma_fill(&mut self.regs, &mut self.vram, addr, inc, fill_byte);
-            return;
-        }
-
+        self.fifo.push(val);
         let inc = self.regs.auto_inc() as u16;
         match self.access_mode {
             AccessMode::Vram => {
@@ -392,6 +388,20 @@ impl Vdp {
         self.status &= !STATUS_FIFO_EMPTY;
         if self.fifo_count >= 4 {
             self.status |= STATUS_FIFO_FULL;
+        }
+
+        if self.dma_fill_pending {
+            self.dma_fill_pending = false;
+            let target = match self.access_mode {
+                AccessMode::Vram  => Some(DmaTarget::Vram),
+                AccessMode::Cram  => Some(DmaTarget::Cram),
+                AccessMode::Vsram => Some(DmaTarget::Vsram),
+                _ => None,
+            };
+            self.vram_addr = dma_fill(
+                &mut self.regs, &mut self.vram, &mut self.cram, &mut self.vsram,
+                &self.fifo, target, self.vram_addr,
+            );
         }
     }
 
@@ -1637,6 +1647,91 @@ mod tests {
         vdp.step_scanline();
         assert_eq!(vdp.status & STATUS_FIFO_EMPTY, STATUS_FIFO_EMPTY, "FIFO should be empty after drain");
         assert_eq!(vdp.status & STATUS_FIFO_FULL,  0,                  "FIFO should not be full after drain");
+    }
+
+    // ── DMA fills ─────────────────────────────────────────────────────────────
+
+    /// Ask for a fill through the control port, as games do. `code` is CD5-CD0.
+    /// The next data write starts it.
+    fn ask_for_fill(vdp: &mut Vdp, code: u16, addr: u16, inc: u8, length: u16) {
+        for (reg, value) in [(1, 0x54), (15, inc as u16), (19, length & 0xFF), (20, length >> 8), (23, 0x80)] {
+            vdp.write_ctrl(0x8000 | reg << 8 | value);
+        }
+        vdp.write_ctrl((code & 3) << 14 | addr & 0x3FFF);
+        vdp.write_ctrl((code >> 2) << 4 | addr >> 14);
+    }
+
+    fn fill_vram(addr: u16, inc: u8, length: u16, word: u16) -> (Vec<u8>, u16) {
+        let mut vdp = Vdp::new();
+        for i in 0..32 { vdp.vram.write_byte(i, 0x11); }
+        ask_for_fill(&mut vdp, 0x21, addr, inc, length);
+        vdp.write_data(word);
+        assert_eq!(vdp.regs.dma_length(), 0);
+        ((0..12).map(|i| vdp.vram.read_byte(i)).collect(), vdp.vram_addr)
+    }
+
+    #[test]
+    fn fill_covers_a_range() {
+        // Games ask for one byte less than the size.
+        let (bytes, end) = fill_vram(0, 1, 7, 0xABAB);
+        assert_eq!(bytes, [0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0xAB, 0x11, 0x11, 0x11, 0x11]);
+        assert_eq!(end, 8);
+    }
+
+    #[test]
+    fn fill_by_words_writes_the_other_half() {
+        let (bytes, end) = fill_vram(0, 2, 3, 0xABCD);
+        assert_eq!(bytes, [0xAB, 0xCD, 0x11, 0xAB, 0x11, 0xAB, 0x11, 0xAB, 0x11, 0x11, 0x11, 0x11]);
+        assert_eq!(end, 8);
+    }
+
+    #[test]
+    fn fill_length_zero_means_65536() {
+        let mut vdp = Vdp::new();
+        ask_for_fill(&mut vdp, 0x21, 0, 1, 0);
+        vdp.write_data(0xFFFF);
+        assert!((0..=0xFFFF).all(|i| vdp.vram.read_byte(i) == 0xFF));
+    }
+
+    /// The word that starts the fill is stored, then come copies of the one
+    /// written three before it.
+    #[test]
+    fn fill_of_colours_and_scroll_uses_the_oldest_word() {
+        for code in [0x23, 0x25] {
+            let mut vdp = Vdp::new();
+            vdp.write_ctrl(0x8F02);
+            vdp.write_ctrl(0x4000);
+            vdp.write_ctrl(0x0000);
+            for word in [0x0222, 0x0444, 0x0666, 0x0888] { vdp.write_data(word); }
+            let before = vdp.vram.0.clone();
+            ask_for_fill(&mut vdp, code, 4, 2, 3);
+            vdp.write_data(0x0AAA);
+            let words = if code == 0x23 { &vdp.cram.0[..8] } else { &vdp.vsram.0[..8] };
+            assert_eq!(words, [0, 0, 0x0AAA, 0x0444, 0x0444, 0x0444, 0, 0], "code {code:#X}");
+            assert!(vdp.vram.0[..] == before[..], "VRAM must not change");
+            assert_eq!(vdp.vram_addr, 12);
+        }
+    }
+
+    #[test]
+    fn fill_of_nothing_writes_nothing() {
+        let mut vdp = Vdp::new();
+        ask_for_fill(&mut vdp, 0x27, 0, 2, 8);
+        vdp.write_data(0xFFFF);
+        assert!(vdp.vram.0.iter().all(|&b| b == 0));
+        assert!(vdp.cram.0.iter().chain(&vdp.vsram.0).all(|&w| w == 0));
+        // The fill is over: this is an ordinary write.
+        ask_for_fill(&mut vdp, 0x01, 0, 2, 8);
+        vdp.write_data(0x1234);
+        assert_eq!((vdp.vram.read_word(0), vdp.vram.read_word(2)), (0x1234, 0));
+    }
+
+    #[test]
+    fn scroll_words_past_the_fortieth_do_not_exist() {
+        let mut vdp = Vdp::new();
+        ask_for_fill(&mut vdp, 0x05, 78, 2, 0);
+        for word in 1..=26 { vdp.write_data(word); }
+        assert_eq!((vdp.vsram.0[39], vdp.vsram.0[0], vdp.vsram.0[1]), (1, 26, 0));
     }
 
     #[test]
