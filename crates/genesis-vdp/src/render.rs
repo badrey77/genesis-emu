@@ -600,7 +600,7 @@ impl Vdp {
 
             VScrollMode::Per2Cell => {
                 let pair = (col / 16) as usize;
-                (self.vsram.get(plane_a, pair) & 0x03FF) as u32
+                (self.vsram.get(!plane_a, pair) & 0x03FF) as u32
             }
         }
     }
@@ -625,7 +625,7 @@ impl Vdp {
             let entry_addr = sprite_base.wrapping_add(idx as u16 * 8);
             // Word 0: Y pos (top of sprite − 128)
             let y_raw  = self.vram.read_word(entry_addr) & 0x1FF;
-            let y_top  = y_raw.wrapping_sub(128) as i32;
+            let y_top  = y_raw as i32 - 128;
             // Word 1: size & link
             let word1  = self.vram.read_word(entry_addr + 2);
             let h_cells = ((word1 >> 8) & 3) as i32 + 1; // 1–4 cells
@@ -640,7 +640,7 @@ impl Vdp {
             let tile_idx = (attr & 0x07FF) as u32;
             // Word 3: X pos − 128
             let x_raw  = self.vram.read_word(entry_addr + 6) & 0x1FF;
-            let x_left = x_raw.wrapping_sub(128) as i32;
+            let x_left = x_raw as i32 - 128;
 
             let y_bottom = y_top + h_cells * 8;
             let line_i = line as i32;
@@ -1310,5 +1310,33 @@ mod tests {
         let vdp = Vdp::new();
         assert_eq!(vdp.status & STATUS_FIFO_EMPTY, STATUS_FIFO_EMPTY);
         assert_eq!(vdp.status & STATUS_FIFO_FULL,  0);
+    }
+
+    #[test]
+    fn sprite_partly_off_top_left_is_still_drawn() {
+        let mut vdp = Vdp::new();
+        vdp.write_ctrl(0x8140); // display enable
+        vdp.cram.0[1] = 0x000E; // red
+        for t in 32..36 { write_solid_tile(&mut vdp, t, 1); }
+        vdp.vram.write_word(0x0000, 120);    // Y = -8
+        vdp.vram.write_word(0x0002, 0x0500); // 2×2 cells, link=0
+        vdp.vram.write_word(0x0004, 0x0020); // tile 32
+        vdp.vram.write_word(0x0006, 120);    // X = -8
+
+        vdp.render_scanline(0);
+
+        assert_eq!(vdp.framebuffer[0], 0xFF, "right half of sprite is visible");
+        assert_eq!(vdp.framebuffer[7 * 4], 0xFF);
+        assert_eq!(vdp.framebuffer[8 * 4], 0x00, "sprite ends at x=8");
+    }
+
+    #[test]
+    fn per_column_vscroll_uses_even_entries_for_plane_a() {
+        let mut vdp = Vdp::new();
+        vdp.write_ctrl(0x8B04); // R11: per-2-cell vertical scroll
+        vdp.vsram.0[2] = 11; // column pair 1, plane A
+        vdp.vsram.0[3] = 22; // column pair 1, plane B
+        assert_eq!(vdp.get_vscroll(true, 16), 11);
+        assert_eq!(vdp.get_vscroll(false, 16), 22);
     }
 }
