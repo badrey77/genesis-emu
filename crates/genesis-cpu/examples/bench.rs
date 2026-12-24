@@ -40,6 +40,7 @@ impl Machine {
         for line in 0..self.bus.vdp.total_lines() {
             let t0 = now();
             self.bus.apu.set_int(self.bus.vdp.scanline == self.bus.vdp.regs.screen_height());
+            self.bus.begin_apu_line(self.z80_debt);
             let (v_int, h_int) = self.bus.vdp.step_scanline();
             let t1 = now();
             if v_int && self.bus.vdp.regs.v_int_enabled() { self.cpu.interrupt(6); }
@@ -61,10 +62,8 @@ impl Machine {
             self.overrun = used - budget;
             let t2 = now();
 
-            self.z80_debt += budget * 7;
-            let z80_cycles = self.z80_debt / 15;
-            self.z80_debt %= 15;
-            self.bus.apu.run(z80_cycles);
+            let z80_cycles = (self.z80_debt + budget * 7) / 15;
+            self.z80_debt = self.bus.finish_apu_line(budget);
             self.bus.joypad1.tick(z80_cycles);
             self.bus.joypad2.tick(z80_cycles);
             let t3 = now();

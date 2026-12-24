@@ -125,6 +125,15 @@ impl ConsoleRegion {
 
 // ── System bus ────────────────────────────────────────────────────────────────
 
+/// How far the Z80 and sound chips have run in the current line.
+#[derive(Default)]
+struct ApuLine {
+    /// Z80 time left over from earlier lines, in 1/15ths of a cycle.
+    debt: u32,
+    /// Z80 cycles already run in this line.
+    done: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct SystemBus {
     #[serde(skip)]
@@ -144,6 +153,10 @@ pub struct SystemBus {
     sram_end:        u32,
     // DMA stall: CPU cycles to freeze after a DMA transfer
     pub dma_cycles_remaining: u32,
+    /// Progress of the sound hardware within the current line. Not needed in
+    /// save states, which are taken between lines.
+    #[serde(skip)]
+    apu_line: ApuLine,
     // TMSS unlock register (0xA14000–0xA14003).
     // Games write "SEGA" here on model-1 hardware; we store it for read-back.
     tmss_reg: u32,
@@ -181,6 +194,7 @@ impl SystemBus {
             sram_start,
             sram_end,
             dma_cycles_remaining: 0,
+            apu_line: ApuLine::default(),
             tmss_reg: 0,
             version_byte: 0,
         };
@@ -208,6 +222,38 @@ impl SystemBus {
         state.vdp.keep_host_state(&mut self.vdp);
         state.apu.keep_host_state(&mut self.apu);
         *self = state;
+    }
+
+    /// Begin a line for the sound hardware. `debt` is what `finish_apu_line`
+    /// returned for the line before.
+    pub fn begin_apu_line(&mut self, debt: u32) { self.apu_line = ApuLine { debt, done: 0 }; }
+
+    /// Run the sound hardware for the rest of a line of `line_cycles` 68K
+    /// cycles. Returns the time left over, in 1/15ths of a Z80 cycle.
+    pub fn finish_apu_line(&mut self, line_cycles: u32) -> u32 {
+        self.run_apu_to(line_cycles);
+        // The Z80 runs at 7/15 of the 68K's clock.
+        (self.apu_line.debt + line_cycles * 7) % 15
+    }
+
+    fn run_apu_to(&mut self, line_cycle: u32) {
+        let due = (self.apu_line.debt + line_cycle * 7) / 15;
+        if due > self.apu_line.done {
+            self.apu.run(due - self.apu_line.done);
+            self.apu_line.done = due;
+        }
+    }
+
+    /// Let the sound hardware catch up with the 68K, before the 68K does
+    /// something that affects it or looks at it. Sonic 2, for one, stops the
+    /// Z80 soon after V-blank begins, but the Z80 has to get its interrupt
+    /// before that.
+    fn sync_apu(&mut self) { self.run_apu_to(self.vdp.line_cycles()); }
+
+    fn write_psg(&mut self, val: u8) {
+        self.sync_apu();
+        self.apu.drain_psg_writes(); // in order with the Z80's
+        self.apu.psg.write(val);
     }
 
     /// Save battery SRAM to a file (no-op if this ROM has no SRAM).
@@ -311,6 +357,7 @@ impl Bus for SystemBus {
             Region::Ram  => Ok(self.ram[Self::ram_offset(addr)]),
             Region::Z80Bus => {
                 let zaddr = (addr & 0xFFFF) as u16;
+                self.sync_apu();
                 Ok(self.apu.z80.bus.read_z80_space(zaddr))
             }
             Region::Io => {
@@ -373,6 +420,7 @@ impl Bus for SystemBus {
             }
             Region::Z80Bus => {
                 let zaddr = (addr & 0xFFFF) as u16;
+                self.sync_apu();
                 self.apu.z80.bus.write_z80_space(zaddr, val);
                 Ok(())
             }
@@ -407,12 +455,18 @@ impl Bus for SystemBus {
             }
             Region::Z80BusReq => {
                 // Even-byte write: bit 0 = 1 → request Z80 bus, 0 → release
-                if addr & 1 == 0 { self.apu.set_bus_req((val & 1) != 0); }
+                if addr & 1 == 0 {
+                    self.sync_apu();
+                    self.apu.set_bus_req((val & 1) != 0);
+                }
                 Ok(())
             }
             Region::Z80Reset => {
                 // Even-byte write: bit 0 = 1 → release reset, 0 → assert reset
-                if addr & 1 == 0 { self.apu.set_reset((val & 1) == 0); }
+                if addr & 1 == 0 {
+                    self.sync_apu();
+                    self.apu.set_reset((val & 1) == 0);
+                }
                 Ok(())
             }
             Region::Vdp => {
@@ -431,7 +485,7 @@ impl Bus for SystemBus {
                         if self.vdp.pending_dma { self.execute_dma(); }
                     }
                     // PSG write port.
-                    0x11 | 0x13 | 0x15 | 0x17 => self.apu.psg.write(val),
+                    0x11 | 0x13 | 0x15 | 0x17 => self.write_psg(val),
                     _ => {}
                 }
                 Ok(())
@@ -494,7 +548,7 @@ impl Bus for SystemBus {
                         // DMA fill triggered by data write: execute immediately
                         // (handled inside write_data already)
                     }
-                    0x10 | 0x12 | 0x14 | 0x16 => self.apu.psg.write(val as u8),
+                    0x10 | 0x12 | 0x14 | 0x16 => self.write_psg(val as u8),
                     0x04 | 0x06 => {
                         self.vdp.write_ctrl(val);
                         // Execute pending DMA transfer immediately
@@ -936,6 +990,51 @@ mod tests {
         let pc_before = bus.apu.z80.pc();
         bus.apu.run(16);
         assert!(bus.apu.z80.pc() > pc_before, "Z80 should advance when not in reset");
+    }
+
+    #[test]
+    fn z80_gets_its_interrupt_before_the_68k_stops_it_in_the_same_line() {
+        // IM 1; EI; HALT        handler at 0038: LD A,55; LD (1000),A; RET
+        let run = |stopped_at: u32| {
+            let mut bus = make_bus();
+            bus.apu.z80.bus.ram[..4].copy_from_slice(&[0xED, 0x56, 0xFB, 0x76]);
+            bus.apu.z80.bus.ram[0x38..0x3E].copy_from_slice(&[0x3E, 0x55, 0x32, 0x00, 0x10, 0xC9]);
+            bus.apu.z80.cpu.registers().set16(iz80::Reg16::SP, 0x1F00);
+            bus.apu.set_reset(false);
+            bus.begin_apu_line(0);
+            let mut debt = bus.finish_apu_line(488);
+            bus.begin_apu_line(debt);
+            bus.apu.set_int(true);
+            bus.vdp.set_line_cycles(stopped_at);
+            bus.write_word(0xA11100, 0x0100).unwrap();
+            debt = bus.finish_apu_line(488);
+            bus.begin_apu_line(debt);
+            bus.apu.set_int(false);
+            bus.vdp.set_line_cycles(100);
+            bus.write_word(0xA11100, 0).unwrap();
+            bus.finish_apu_line(488);
+            bus.apu.z80.bus.ram[0x1000]
+        };
+        assert_eq!(run(200), 0x55);
+        assert_eq!(run(0), 0, "stopped for as long as the interrupt lasted");
+    }
+
+    #[test]
+    fn apu_time_does_not_depend_on_when_it_catches_up() {
+        let mut times = Vec::new();
+        for steps in [&[][..], &[100, 101, 350], &[487]] {
+            let mut bus = make_bus();
+            bus.apu.set_reset(false); // the RAM is all NOPs
+            let mut debt = 0;
+            for _ in 0..100 {
+                bus.begin_apu_line(debt);
+                for &at in steps { bus.run_apu_to(at); }
+                debt = bus.finish_apu_line(489);
+            }
+            times.push((bus.apu.z80.cycles, debt));
+        }
+        // 48900 * 7 / 15 = 22820 cycles, overshot by the last instruction.
+        assert_eq!(times, [(22823, 0); 3]);
     }
 
     #[test]

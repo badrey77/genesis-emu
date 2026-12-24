@@ -251,6 +251,7 @@ impl Vdp {
     /// Tell the VDP how far into the line the 68K is, in 68K cycles.
     #[inline(always)]
     pub fn set_line_cycles(&mut self, cycles: u32) { self.line_cycles = cycles; }
+    pub fn line_cycles(&self) -> u32 { self.line_cycles }
 
     /// Horizontal beam position in pixels, as the 9-bit hardware counter shows
     /// it. A line here starts where the H interrupt is raised, just after the

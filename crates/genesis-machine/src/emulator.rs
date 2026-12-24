@@ -218,13 +218,10 @@ impl Emulator {
 
             self.line_overrun = line_cycles.saturating_sub(cycles_per_line);
 
-            // Run the Z80 and sound chips for the same line.
-            // Ratio: Z80_clk/68K_clk = 7/15. Fractional remainder carried
-            // forward in z80_debt so timing is exact across scanlines.
-            self.z80_debt += cycles_per_line * 7;
-            let z80_cycles = self.z80_debt / 15;
-            self.z80_debt %= 15;
-            self.bus.apu.run(z80_cycles);
+            // Bring the Z80 and sound chips to the end of the line too. The
+            // remainder is carried forward so that timing is exact.
+            let z80_cycles = (self.z80_debt + cycles_per_line * 7) / 15;
+            self.z80_debt = self.bus.finish_apu_line(cycles_per_line);
             self.bus.joypad1.tick(z80_cycles);
             self.bus.joypad2.tick(z80_cycles);
         }
@@ -254,6 +251,7 @@ impl Emulator {
         // The Z80 gets its VBlank interrupt for exactly one line, whether or
         // not the 68K's is enabled.
         self.bus.apu.set_int(self.bus.vdp.scanline == self.bus.vdp.regs.screen_height());
+        self.bus.begin_apu_line(self.z80_debt);
         let (v_int, h_int) = self.bus.vdp.step_scanline();
 
         // Deliver interrupts before the CPU executes this line's instructions.

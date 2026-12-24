@@ -12,5 +12,6 @@ bitflags = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+iz80 = "0.5.1"
 serde_json = { workspace = true }
 flate2 = "1"
