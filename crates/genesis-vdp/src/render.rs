@@ -28,8 +28,8 @@ const STATUS_DMA:       u16 = 0x0002;
 const STATUS_H_BLANK:   u16 = 0x0004;
 const STATUS_V_BLANK:   u16 = 0x0008;
 const STATUS_ODD_FRAME: u16 = 0x0010;
-const STATUS_SOVR:      u16 = 0x0020; // sprite overflow
-const STATUS_SCOL:      u16 = 0x0040; // sprite collision
+const STATUS_SOVR:      u16 = 0x0040; // sprite overflow
+const STATUS_SCOL:      u16 = 0x0020; // sprite collision
 const STATUS_VINT:      u16 = 0x0080;
 const STATUS_FIFO_FULL: u16 = 0x0100;
 const STATUS_FIFO_EMPTY:u16 = 0x0200;
@@ -61,6 +61,10 @@ pub struct Vdp {
     // Timing
     pub scanline:    u32,
     h_int_counter:   u8,
+    /// 68K cycles into the current line. Set before each instruction, so save
+    /// states do not need it.
+    #[serde(skip)]
+    line_cycles:     u32,
     pub frame:       u64,
     pub v_int_pending: bool,
     pub h_int_pending: bool,
@@ -167,6 +171,7 @@ impl Vdp {
             pal: false,
             scanline: 0,
             h_int_counter: 0,
+            line_cycles: 0,
             frame: 0,
             v_int_pending: false,
             h_int_pending: false,
@@ -209,19 +214,43 @@ impl Vdp {
     /// Read the status register (16-bit, also resets ctrl state)
     pub fn read_status(&mut self) -> u16 {
         self.ctrl_state = CtrlState::Lo;
-        let s = self.status | self.pal_status();
+        let s = self.status | self.pal_status() | self.h_blank_status();
         // Clear VINT and collision flags on read
         self.v_int_pending = false;
-        self.status &= !(STATUS_VINT | STATUS_SCOL | STATUS_SOVR);        s
+        self.status &= !(STATUS_VINT | STATUS_SCOL | STATUS_SOVR);
+        s
     }
 
     /// Non-consuming status peek (for bus read_word which takes &self)
     pub fn status_peek(&self) -> u16 {
-        self.status | self.pal_status() | STATUS_FIFO_EMPTY
+        self.status | self.pal_status() | self.h_blank_status() | STATUS_FIFO_EMPTY
     }
 
-    /// Read HV counter: high byte = H position (0 — no sub-scanline tracking),
-    /// low byte = V counter. The 9-bit counter jumps once during blanking so
+    /// Tell the VDP how far into the line the 68K is, in 68K cycles.
+    #[inline(always)]
+    pub fn set_line_cycles(&mut self, cycles: u32) { self.line_cycles = cycles; }
+
+    /// Horizontal beam position in pixels, as the 9-bit hardware counter shows
+    /// it. A line here starts where the H interrupt is raised, just after the
+    /// last visible pixel; the counter then runs on through H-blank, jumping
+    /// once, and wraps to 0 near the left edge of the next line.
+    fn h_position(&self) -> u32 {
+        let (pixels, start, last_before_jump, after_jump) =
+            if self.screen_w == 320 { (420, 0x14C, 0x16C, 0x1C9) } else { (342, 0x10A, 0x127, 0x1D2) };
+        let elapsed = (self.line_cycles * 7 * pixels / MASTER_CLOCKS_PER_LINE).min(pixels - 1);
+        let h = start + elapsed;
+        if h <= last_before_jump { return h; }
+        (h - last_before_jump - 1 + after_jump) & 0x1FF
+    }
+
+    fn h_blank_status(&self) -> u16 {
+        let (set, clear) = if self.screen_w == 320 { (0xB3, 0x06) } else { (0x93, 0x05) };
+        let h = self.h_position() >> 1;
+        if h >= set || h < clear { STATUS_H_BLANK } else { 0 }
+    }
+
+    /// Read HV counter: high byte = V counter, low byte = H counter (in steps
+    /// of 2 pixels). The 9-bit counter jumps once during blanking so
     /// that it ends each frame at 0x1FF; only its low 8 bits are readable.
     pub fn read_hv(&self) -> u16 {
         let last_before_jump = match (self.pal, self.regs.is_v30()) {
@@ -236,9 +265,7 @@ impl Vdp {
         } else {
             self.scanline as u8
         };
-        // H counter (high byte): we don't track intra-scanline position;
-        // returning 0 is correct when the read happens at the start of a line.
-        vc as u16
+        (vc as u16) << 8 | (self.h_position() >> 1) as u16
     }
 
     /// Write to control port — handles both register writes and VRAM address setup
@@ -536,18 +563,18 @@ impl Vdp {
     }
 
     /// Return the pixel x-range `[x0, x1)` covered by the window on `line`,
-    /// or `None` if the window does not cover this line or has zero width.
+    /// or `None` if there is no window on it. The window fills the lines in its
+    /// vertical range; its horizontal range applies to all the others.
     fn window_coverage(&self, line: u32) -> Option<(usize, usize)> {
         let (down, vp) = self.regs.window_v_pos();
         let vp_px = vp * 8;
         // DOWN=0: window covers lines 0 .. vp_px (disabled when vp_px == 0)
         // DOWN=1: window covers lines vp_px .. end
         let in_v = if down { line >= vp_px } else { vp_px > 0 && line < vp_px };
-        if !in_v { return None; }
-
         let (rigt, hp) = self.regs.window_h_pos();
         let hp_px = hp as usize * 16; // each step is 2 cells = 16 px
         let w = self.screen_w as usize;
+        if in_v { return Some((0, w)); }
         // RIGT=0: window covers x  0 .. hp_px (disabled when hp_px == 0)
         // RIGT=1: window covers x  hp_px .. w
         let (x0, x1) = if rigt { (hp_px, w) } else { (0, hp_px.min(w)) };
@@ -859,7 +886,7 @@ mod tests {
         if v30 { vdp.write_ctrl(0x8108); }
         let mut seq = Vec::new();
         loop {
-            seq.push(vdp.read_hv() as u8);
+            seq.push((vdp.read_hv() >> 8) as u8);
             vdp.step_scanline();
             if vdp.scanline == 0 { return seq; }
         }
@@ -1050,6 +1077,34 @@ mod tests {
     }
 
     #[test]
+    fn h_blank_and_h_counter_follow_the_line() {
+        for (mode, set, clear) in [(0x8C81, 30..36, 112..122), (0x8C00, 38..46, 118..130)] {
+            let mut vdp = Vdp::new();
+            vdp.write_ctrl(mode);
+            let mut blank = Vec::new();
+            for cycle in 0..489 {
+                vdp.set_line_cycles(cycle);
+                let bit = vdp.read_status() & STATUS_H_BLANK != 0;
+                assert_eq!(vdp.status_peek() & STATUS_H_BLANK != 0, bit);
+                if bit { blank.push(cycle); }
+            }
+            let (first, last) = (blank[0], *blank.last().unwrap());
+            assert!(set.contains(&first) && clear.contains(&last), "{first} {last}");
+            assert_eq!(blank.len() as u32, last - first + 1, "one H-blank per line");
+            // An instruction can start late and run past the end of the line.
+            vdp.set_line_cycles(700);
+            assert_eq!(vdp.read_status() & STATUS_H_BLANK, 0);
+        }
+    }
+
+    #[test]
+    fn hv_counter_has_the_line_in_the_high_byte() {
+        let mut vdp = Vdp::new();
+        vdp.scanline = 100;
+        assert_eq!(vdp.read_hv(), 100 << 8 | 0x85);
+    }
+
+    #[test]
     fn window_coverage_disabled_by_default() {
         let vdp = Vdp::new();
         // Default R17=0 (RIGT=0, HP=0) → zero-width left window → None
@@ -1062,9 +1117,10 @@ mod tests {
         let mut vdp = Vdp::new();
         // R17 = 0x85: RIGT=1, HP=5 → window from pixel 80 to screen_w (256)
         vdp.write_ctrl(0x9185); // R17 = 0x85
-        // R18 = 0x80: DOWN=1, VP=0 → window covers all lines
-        vdp.write_ctrl(0x9280); // R18 = 0x80
-        assert_eq!(vdp.window_coverage(0), Some((80, 256)));
+        // R18 = 0x04: DOWN=0, VP=4 → lines 0..32 are all window
+        vdp.write_ctrl(0x9204);
+        assert_eq!(vdp.window_coverage(31), Some((0, 256)));
+        assert_eq!(vdp.window_coverage(32), Some((80, 256)));
     }
 
     #[test]
@@ -1072,8 +1128,7 @@ mod tests {
         let mut vdp = Vdp::new();
         // R18 = 0x04: DOWN=0, VP=4 → window covers lines 0..32 (4 cells × 8)
         vdp.write_ctrl(0x9204); // R18 = 0x04
-        // R17 = 0x80: RIGT=1, HP=0 → full width
-        vdp.write_ctrl(0x9180); // R17 = 0x80
+        // R17 stays 0: no window on other lines (Streets of Rage 2 status bar)
         assert_eq!(vdp.window_coverage(0),  Some((0, 256)));
         assert_eq!(vdp.window_coverage(31), Some((0, 256)));
         assert_eq!(vdp.window_coverage(32), None); // line 32 is outside VP=4 range

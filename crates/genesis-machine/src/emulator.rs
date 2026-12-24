@@ -196,6 +196,7 @@ impl Emulator {
                     self.position = Some(FramePosition { line, line_cycles, vblank: vblank_fired });
                     return RunEnd::Paused;
                 }
+                self.bus.vdp.set_line_cycles(line_cycles);
                 match monitor.step(&mut self.cpu, &mut self.bus) {
                     Ok(c) => line_cycles += c,
                     Err(e) => {

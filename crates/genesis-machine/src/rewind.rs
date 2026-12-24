@@ -214,7 +214,7 @@ mod tests {
     #[test]
     fn randomized_round_trip_eviction_and_bound() {
         for seed in 1..=300u64 {
-            let mut rng = Rng(seed * 0x9E37_79B9_7F4A_7C15);
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let budget = 500 + rng.below(20_000);
             let mut buf = RewindBuffer::new(budget);
             let mut current: Vec<u8> = (0..rng.below(2000)).map(|_| rng.next() as u8).collect();

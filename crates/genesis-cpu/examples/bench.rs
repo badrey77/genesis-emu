@@ -55,6 +55,7 @@ impl Machine {
                     self.bus.dma_cycles_remaining -= stall;
                     continue;
                 }
+                self.bus.vdp.set_line_cycles(used);
                 used += self.cpu.step(&mut self.bus).expect("68K error");
             }
             self.overrun = used - budget;
