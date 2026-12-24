@@ -1,311 +1,137 @@
-//! The original pixel-by-pixel renderer, kept to check the optimized one against.
+//! A slow renderer that works out each pixel on its own, straight from the
+//! rules, to check the real one against.
 
 use super::*;
 
+/// One layer's pixel: CRAM index (low 4 bits 0 = transparent) and priority.
+#[derive(Clone, Copy, Default)]
+struct Dot { cram: u8, high: bool }
+
+impl Dot {
+    fn opaque(self) -> bool { self.cram & 15 != 0 }
+}
+
+struct Sprite { x: i32, y: i32, cols: i32, rows: i32, attr: u16, width: i32 }
+
 impl Vdp {
+    fn ref_double(&self) -> bool { self.regs.raw[12] & 6 == 6 }
+
+    fn ref_row(&self, line: u32) -> u32 {
+        if self.ref_double() { line * 2 + (self.frame % 2) as u32 } else { line }
+    }
+
+    /// Pixel (x, y) of a tile, y counting to 16 in interlace mode 2.
+    fn ref_tile(&self, attr: u16, x: u32, y: u32) -> Dot {
+        let (index, height) = if self.ref_double() { ((attr & 0x3FF) * 2, 16) } else { (attr & 0x7FF, 8) };
+        let y = if attr & 0x1000 != 0 { height - 1 - y } else { y };
+        // The lower half of a 16-row tile is the next 8-row tile.
+        let addr = (index + (y / 8) as u16) * 32;
+        let colour = self.vram.tile_pixel(addr, (y % 8) as u8, x as u8, attr & 0x0800 != 0, false);
+        Dot { cram: (attr >> 13 & 3) as u8 * 16 + colour, high: attr & 0x8000 != 0 }
+    }
+
+    fn ref_plane(&self, plane_a: bool, line: u32, px: u32) -> Dot {
+        let cell = if self.ref_double() { 16 } else { 8 };
+        let base = if plane_a { self.regs.plane_a_base() } else { self.regs.plane_b_base() };
+        let (w, h) = (self.regs.plane_w().cells(), self.regs.plane_h().cells());
+        let x = (px + 1024 - self.get_hscroll(plane_a, line)) % (w * 8);
+        let y = (self.ref_row(line) + self.get_vscroll(plane_a, px)) % (h * cell);
+        let at = base + (y / cell * w + x / 8) * 2;
+        self.ref_tile(self.vram.read_word(at as u16), x % 8, y % cell)
+    }
+
+    fn ref_window(&self, line: u32, px: u32) -> Dot {
+        let at = self.regs.window_base() + (line / 8 * self.regs.window_width_cells() + px / 8) * 2;
+        let cell = if self.ref_double() { 16 } else { 8 };
+        self.ref_tile(self.vram.read_word(at as u16), px % 8, self.ref_row(line) % cell)
+    }
+
+    /// The sprites that reach the screen on a line, cut to the pixel limit.
+    fn ref_sprites(&mut self, line: u32) -> Vec<Sprite> {
+        let h40 = self.regs.is_h40();
+        let double = self.ref_double();
+        let row = self.ref_row(line) as i32;
+        let word = |i: usize, n: usize| self.vram.read_word((self.regs.sprite_base() as usize + i * 8 + n * 2) as u16);
+
+        let mut order = vec![0usize];
+        while order.len() < if h40 { 80 } else { 64 } {
+            let next = (word(*order.last().unwrap(), 1) & 0x7F) as usize;
+            if next == 0 || next >= if h40 { 80 } else { 64 } { break; }
+            order.push(next);
+        }
+        let mut found: Vec<Sprite> = order.into_iter().map(|i| {
+            let size = word(i, 1);
+            let (cols, rows) = ((size >> 10 & 3) as i32 + 1, (size >> 8 & 3) as i32 + 1);
+            let y = if double { (word(i, 0) & 0x3FF) as i32 - 256 } else { (word(i, 0) & 0x1FF) as i32 - 128 };
+            Sprite { x: (word(i, 3) & 0x1FF) as i32, y, cols, rows, attr: word(i, 2), width: cols * 8 }
+        }).filter(|s| row >= s.y && row < s.y + s.rows * if double { 16 } else { 8 }).collect();
+
+        let limit = if h40 { 20 } else { 16 };
+        if found.len() > limit { self.status |= STATUS_SOVR; }
+        found.truncate(limit);
+
+        let mut left = if h40 { 320 } else { 256 };
+        for s in &mut found {
+            s.width = s.width.min(left);
+            left -= s.width;
+        }
+        let carried = line > 0 && self.sprite_dot_overflow;
+        self.sprite_dot_overflow = left == 0;
+        let mask = (0..found.len()).find(|&i| found[i].x == 0 && (carried || found[..i].iter().any(|s| s.x != 0)));
+        if let Some(i) = mask { found.truncate(i); }
+        found
+    }
+
+    fn ref_sprite_pixel(&self, s: &Sprite, line: u32, px: u32) -> Dot {
+        let cell = if self.ref_double() { 16 } else { 8 };
+        let (mut x, mut y) = (px as i32 + 128 - s.x, self.ref_row(line) as i32 - s.y);
+        if x < 0 || x >= s.width { return Dot::default(); }
+        if s.attr & 0x0800 != 0 { x = s.cols * 8 - 1 - x; }
+        if s.attr & 0x1000 != 0 { y = s.rows * cell - 1 - y; }
+        let tile = (s.attr as i32 + x / 8 * s.rows + y / cell) as u16 & 0x7FF;
+        self.ref_tile(s.attr & 0xE000 | tile, (x % 8) as u32, (y % cell) as u32)
+    }
+
     pub(super) fn reference_render_scanline(&mut self, line: u32) {
-        let w = self.screen_w as usize;
-        let row_start = line as usize * w;
-        let shi_active = self.regs.mode4().contains(Mode4::SHI);
-
-        // 1. Fill with background colour (overwritten in step 6 when SHI active)
-        // Use to_rgba directly — backdrop colour index 0 is NOT transparent.
-        let bg_idx = (self.regs.bg_palette() as usize * 16 + self.regs.bg_colour() as usize) & 63;
-        let bg_col = Cram::to_rgba(self.cram.0[bg_idx]);
-        for px in 0..w {
-            let i = (row_start + px) * 4;
-            if i + 3 < self.framebuffer.len() {
-                self.framebuffer[i..i+4].copy_from_slice(&bg_col);
-            }
-        }
-
-        if !self.regs.display_enabled() { return; }
-
-        // Layer buffer: (priority, palette, colour_idx)
-        // priority: 0 = bg, 1 = low-priority, 2 = high-priority
-        let mut layer: Vec<(u8, u8, u8)> = vec![(0, 0, 0); w];
-        // Shadow/highlight state per pixel (empty slice when SHI inactive = zero overhead)
-        // Values: SHI_SHADOW=0 (default), SHI_NORMAL=1, SHI_HIGHLIGHT=2
-        let mut shi: Vec<u8> = if shi_active { vec![SHI_SHADOW; w] } else { Vec::new() };
-
-        // 2. Plane B — always full width
-        self.reference_render_plane(line, false, &mut layer, None, &mut shi);
-        // 3. Plane A — skip window region
-        let win = self.window_coverage(line);
-        self.reference_render_plane(line, true, &mut layer, win, &mut shi);
-        // 4. Window
-        if let Some((x0, x1)) = win {
-            self.reference_render_window(line, &mut layer, x0, x1, &mut shi);
-        }
-        // 5. Sprites
-        self.reference_render_sprites(line, &mut layer, &mut shi);
-
-        // 6. Write layer to framebuffer (with SHI brightness transform when active)
-        for px in 0..w {
-            let (_, pal, col) = layer[px];
-            let rgba = if col != 0 {
-                self.cram.get_rgba(pal, col)
-            } else if shi_active {
-                bg_col  // background pixel: still gets SHI treatment
-            } else {
-                continue; // background already filled in step 1
-            };
-            let final_rgba = if shi_active { apply_shi(rgba, shi[px]) } else { rgba };
-            let i = (row_start + px) * 4;
-            if i + 3 < self.framebuffer.len() {
-                self.framebuffer[i..i+4].copy_from_slice(&final_rgba);
-            }
-        }
-
-        // 7. Column-0 blanking: leftmost 8 pixels → background (shadow-adjusted if SHI)
-        if self.regs.mode1().contains(Mode1::COL0_BLANK) {
-            let col0 = if shi_active { apply_shi(bg_col, SHI_SHADOW) } else { bg_col };
-            for px in 0..8usize {
-                let i = (row_start + px) * 4;
-                if i + 3 < self.framebuffer.len() {
-                    self.framebuffer[i..i+4].copy_from_slice(&col0);
-                }
-            }
-        }
-    }
-
-    /// Render one scroll plane (A or B) for one scanline into layer buffer.
-    /// `skip`: optional pixel range `[x0, x1)` to leave untouched (used to exclude
-    /// the window region when rendering plane A).
-
-    fn reference_render_plane(
-        &self,
-        line: u32,
-        plane_a: bool,
-        layer: &mut [(u8, u8, u8)],
-        skip: Option<(usize, usize)>,
-        shi: &mut [u8],
-    ) {
-        let w = self.screen_w as usize;
-
-        let plane_base = if plane_a {
-            self.regs.plane_a_base()
-        } else {
-            self.regs.plane_b_base()
-        };
-
-        let plane_w = self.regs.plane_w().cells();
-        let plane_h = self.regs.plane_h().cells();
+        let w = self.screen_w;
+        let shi = self.regs.mode4().contains(Mode4::SHI);
+        let backdrop = self.regs.raw[7] & 63;
+        let window = self.window_coverage(line).map_or(0..0, |(x0, x1)| x0 as u32..x1 as u32);
+        let sprites = self.ref_sprites(line);
 
         for px in 0..w {
-            if let Some((sx0, sx1)) = skip {
-                if px >= sx0 && px < sx1 {
-                    continue;
-                }
-            }
+            let b = self.ref_plane(false, line, px);
+            let a = if window.contains(&px) { self.ref_window(line, px) } else { self.ref_plane(true, line, px) };
+            let mut hits = sprites.iter().map(|s| self.ref_sprite_pixel(s, line, px)).filter(|d| d.opaque());
+            let s = hits.next().unwrap_or_default();
+            let collision = hits.next().is_some();
+            drop(hits);
+            if collision { self.status |= STATUS_SCOL; }
 
-            let hscroll = self.get_hscroll(plane_a, line);
-            let vscroll = self.get_vscroll(plane_a, px as u32);
-
-            let scrolled_x =
-                ((px as u32).wrapping_sub(hscroll)) % (plane_w * 8);
-
-            let scrolled_y =
-                (line.wrapping_add(vscroll)) % (plane_h * 8);
-
-            let cell_x = scrolled_x / 8;
-            let cell_y = scrolled_y / 8;
-            let pixel_x = (scrolled_x % 8) as u8;
-            let pixel_y = (scrolled_y % 8) as u8;
-
-            let nt_idx = cell_y * plane_w + cell_x;
-            let nt_addr = (plane_base as u16).wrapping_add((nt_idx as u16) * 2);
-            let entry = self.vram.read_word(nt_addr);
-
-            let priority = ((entry >> 15) & 1) as u8;
-            let palette  = ((entry >> 13) & 3) as u8;
-            let vflip    = (entry >> 12) & 1 != 0;
-            let hflip    = (entry >> 11) & 1 != 0;
-            let tile_idx = (entry & 0x07FF) as u32;
-
-            let tile_addr = (tile_idx * 32) as u16;
-            let colour = self.vram.tile_pixel(tile_addr, pixel_y, pixel_x, hflip, vflip);
-
-            if colour != 0 {
-                let new_prio = match (plane_a, priority != 0) {
-                    (false, false) => PRIO_PLANE_B_LO,
-                    (true,  false) => PRIO_PLANE_A_LO,
-                    (false, true)  => PRIO_PLANE_B_HI,
-                    (true,  true)  => PRIO_PLANE_A_HI,
-                };
-
-                if new_prio > layer[px].0 {
-                    layer[px] = (new_prio, palette, colour);
-
-                    if priority != 0 && !shi.is_empty() {
-                        shi[px] = SHI_NORMAL;
+            // -1 shadow, 0 normal, 1 highlight
+            let mut light = if shi && !a.high && !b.high { -1 } else { 0 };
+            // Front to back.
+            let order = [(s, true, true), (a, true, false), (b, true, false), (s, false, true), (a, false, false), (b, false, false)];
+            let mut cram = backdrop;
+            for (dot, high, is_sprite) in order {
+                if !dot.opaque() || dot.high != high { continue; }
+                if shi && is_sprite {
+                    match dot.cram {
+                        0x3E => { light += 1; continue; }
+                        0x3F => { light = -1; continue; }
+                        c if high || c % 16 == 14 => light = 0,
+                        _ => {}
                     }
                 }
+                cram = dot.cram;
+                break;
             }
-        }
-    }
-
-    /// Render the window plane into `layer` for the pixel range `[x0, x1)`.
-    /// The window is non-scrolling: pixel `px` maps directly to cell `px/8`.
-    fn reference_render_window(&self, line: u32, layer: &mut [(u8, u8, u8)], x0: usize, x1: usize, shi: &mut [u8]) {
-        let win_base = self.regs.window_base() as u16;
-        let win_w    = self.regs.window_width_cells();
-        let cell_y   = line / 8;
-        let pixel_y  = (line % 8) as u8;
-
-        for px in x0..x1 {
-            let cell_x  = (px as u32) / 8;
-            let pixel_x = (px % 8) as u8;
-
-            let nt_idx  = (cell_y * win_w + cell_x) as u16;
-            let nt_addr = win_base.wrapping_add(nt_idx * 2);
-            let entry   = self.vram.read_word(nt_addr);
-
-            let priority = ((entry >> 15) & 1) as u8;
-            let palette  = ((entry >> 13) & 3) as u8;
-            let vflip    = (entry >> 12) & 1 != 0;
-            let hflip    = (entry >> 11) & 1 != 0;
-            let tile_idx = (entry & 0x07FF) as u32;
-
-            let colour = self.vram.tile_pixel((tile_idx * 32) as u16, pixel_y, pixel_x, hflip, vflip);
-
-            // Same priority logic as reference_render_plane: only overwrite lower-priority content.
-            // Transparent window pixels leave plane B content intact.
-            if colour != 0 {
-                let new_prio = if priority != 0 {
-                    PRIO_PLANE_A_HI
-                } else {
-                    PRIO_PLANE_A_LO
-                };
-
-                if new_prio > layer[px].0 {
-                    layer[px] = (new_prio, palette, colour);
-
-                    if priority != 0 && !shi.is_empty() {
-                        shi[px] = SHI_NORMAL;
-                    }
-                }
+            if px < 8 && self.regs.mode1().contains(Mode1::COL0_BLANK) {
+                (cram, light) = (backdrop, if shi { -1 } else { 0 });
             }
-        }
-    }
-
-    /// Render sprites for one scanline.
-    fn reference_render_sprites(&mut self, line: u32, layer: &mut [(u8, u8, u8)], shi: &mut [u8]) {
-        let sprite_base = self.regs.sprite_base() as u16;
-        let w = self.screen_w as usize;
-        let mut sprites_this_line = 0u32;
-        let mut pixels_this_line  = 0u32;
-        let max_sprites = if self.regs.is_h40() { 20 } else { 16 };
-        let max_pixels  = if self.regs.is_h40() { 320 } else { 256 };
-
-        // Walk sprite list (max 80 sprites, terminated by link=0 or after 80)
-        let mut idx = 0usize;
-        let mut visited = [false; 80];
-
-        loop {
-            if idx >= 80 || visited[idx] { break; }
-            visited[idx] = true;
-
-            let entry_addr = sprite_base.wrapping_add(idx as u16 * 8);
-            // Word 0: Y pos (top of sprite − 128)
-            let y_raw  = self.vram.read_word(entry_addr) & 0x1FF;
-            let y_top  = y_raw as i32 - 128;
-            // Word 1: size & link
-            let word1  = self.vram.read_word(entry_addr + 2);
-            let h_cells = ((word1 >> 8) & 3) as i32 + 1; // 1–4 cells
-            let w_cells = ((word1 >> 10) & 3) as i32 + 1;
-            let link    = (word1 & 0x7F) as usize;
-            // Word 2: attributes (priority, palette, flip, tile)
-            let attr   = self.vram.read_word(entry_addr + 4);
-            let priority = ((attr >> 15) & 1) as u8;
-            let palette  = ((attr >> 13) & 3) as u8;
-            let vflip    = (attr >> 12) & 1 != 0;
-            let hflip    = (attr >> 11) & 1 != 0;
-            let tile_idx = (attr & 0x07FF) as u32;
-            // Word 3: X pos − 128
-            let x_raw  = self.vram.read_word(entry_addr + 6) & 0x1FF;
-            let x_left = x_raw as i32 - 128;
-
-            let y_bottom = y_top + h_cells * 8;
-            let line_i = line as i32;
-
-            if line_i >= y_top && line_i < y_bottom {
-                // Sprite masking: the first sprite visible on this line with X=0
-                // suppresses all sprites for the remainder of the line.
-                if sprites_this_line == 0 && x_raw == 0 {
-                    return;
-                }
-
-                sprites_this_line += 1;
-                if sprites_this_line > 64 {
-                    self.status |= STATUS_SOVR; // sprite overflow
-                }
-
-                let sprite_row = if vflip {
-                    h_cells * 8 - 1 - (line_i - y_top)
-                } else {
-                    line_i - y_top
-                };
-                let tile_row_in_sprite = (sprite_row / 8) as u32;
-                let pixel_y = (sprite_row % 8) as u8;
-
-                for cw in 0..w_cells as u32 {
-                    let tile_col = if hflip { w_cells as u32 - 1 - cw } else { cw };
-                    // Tiles are stored column-major within a sprite
-                    let tile_offset = tile_col * h_cells as u32 + tile_row_in_sprite;
-                    let tile = tile_idx + tile_offset;
-                    let tile_addr = (tile * 32) as u16;
-
-                    for px in 0..8u32 {
-                        let screen_x = x_left + (cw as i32) * 8 + px as i32;
-                        if screen_x < 0 || screen_x >= w as i32 { continue; }
-
-                        let pixel_x = if hflip { 7 - px as u8 } else { px as u8 };
-                        let colour = self.vram.tile_pixel(tile_addr, pixel_y, pixel_x, false, false);
-
-                        if colour != 0 {
-                            pixels_this_line += 1;
-                            if pixels_this_line > max_pixels {
-                                self.status |= STATUS_SOVR;
-                                continue;
-                            }
-
-                            let sx = screen_x as usize;
-
-                            // SHI operator sprites (palette 3, colour 14/15): modify
-                            // shadow state for the underlying pixel but are not drawn.
-                            if !shi.is_empty() && palette == 3 && (colour == 14 || colour == 15) {
-                                shi[sx] = if colour == 14 { SHI_HIGHLIGHT } else { SHI_SHADOW };
-                                continue;
-                            }
-
-                            let existing = layer[sx];
-
-                            if existing.0 != PRIO_BG && existing.2 != 0 {
-                                self.status |= STATUS_SCOL;
-                            }
-
-                            let new_prio = if priority != 0 {
-                                PRIO_SPRITE_HI
-                            } else {
-                                PRIO_SPRITE_LO
-                            };
-
-                            if new_prio > existing.0 {
-                                layer[sx] = (new_prio, palette, colour);
-
-                                if priority != 0 && !shi.is_empty() {
-                                    shi[sx] = SHI_NORMAL;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if sprites_this_line >= max_sprites as u32 { break; }
-            if link == 0 { break; }
-            idx = link;
+            let rgba = apply_shi(Cram::to_rgba(self.cram.0[cram as usize]), (light + 1) as u8);
+            let at = ((line * w + px) * 4) as usize;
+            self.framebuffer[at..at + 4].copy_from_slice(&rgba);
         }
     }
 }

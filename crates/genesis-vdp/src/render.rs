@@ -5,7 +5,6 @@ use super::vram::{Vram, Cram, Vsram};
 use super::dma::dma_fill;
 use serde::{Deserialize, Serialize};
 
-const PRIO_BG:          u8 = 0;
 const PRIO_PLANE_B_LO:  u8 = 1;
 const PRIO_PLANE_A_LO:  u8 = 2;
 const PRIO_SPRITE_LO:   u8 = 3;
@@ -65,6 +64,10 @@ pub struct Vdp {
     /// states do not need it.
     #[serde(skip)]
     line_cycles:     u32,
+    /// The previous line used up its sprite pixels. Never carried from one
+    /// frame to the next, so save states do not need it.
+    #[serde(skip)]
+    sprite_dot_overflow: bool,
     pub frame:       u64,
     pub v_int_pending: bool,
     pub h_int_pending: bool,
@@ -118,29 +121,23 @@ const PIXEL_PRIO_SHIFT: u32 = 8;
 
 const MAX_WIDTH: usize = 320;
 
-/// Pixel for colour `colour` of the palette in `entry`, drawn over `under`.
-/// High-priority pixels end the shadow, others leave the state as it was.
-#[inline(always)]
-fn draw_pixel(under: Pixel, colour: u32, entry: u16, prio: u8) -> Pixel {
-    let shi = if entry & 0x8000 != 0 {
-        (SHI_NORMAL as Pixel) << PIXEL_SHI_SHIFT
-    } else {
-        under & (3 << PIXEL_SHI_SHIFT)
-    };
-    (prio as Pixel) << PIXEL_PRIO_SHIFT | shi | (entry >> 13 & 3) << 4 | colour as Pixel
-}
-
 /// Draw the first pixels of a tile row wherever they are opaque and belong
-/// above what is there. `lo` and `hi` are the layer's PRIO_* values.
+/// above what is there. `lo` and `hi` are the layer's PRIO_* values. A
+/// high-priority tile ends the shadow even where it is transparent.
 #[inline(always)]
 fn draw_tile(out: &mut [Pixel], mut row: u32, entry: u16, lo: u8, hi: u8) {
-    if row == 0 { return; }
-    let prio = if entry & 0x8000 != 0 { hi } else { lo };
+    let high = entry & 0x8000 != 0;
+    if row == 0 && !high { return; }
+    let prio = if high { hi } else { lo } as Pixel;
+    let normal = if high { (SHI_NORMAL as Pixel) << PIXEL_SHI_SHIFT } else { 0 };
     for pixel in out {
-        let colour = row >> 28;
+        let colour = (row >> 28) as Pixel;
         row <<= 4;
-        if colour != 0 && prio as Pixel > *pixel >> PIXEL_PRIO_SHIFT {
-            *pixel = draw_pixel(*pixel, colour, entry, prio);
+        // Planes only ever see shadow (0) and normal (1).
+        *pixel |= normal;
+        if colour != 0 && prio > *pixel >> PIXEL_PRIO_SHIFT {
+            *pixel = prio << PIXEL_PRIO_SHIFT | *pixel & (3 << PIXEL_SHI_SHIFT)
+                | (entry >> 13 & 3) << 4 | colour;
         }
     }
 }
@@ -172,6 +169,7 @@ impl Vdp {
             scanline: 0,
             h_int_counter: 0,
             line_cycles: 0,
+            sprite_dot_overflow: false,
             frame: 0,
             v_int_pending: false,
             h_int_pending: false,
@@ -420,17 +418,12 @@ impl Vdp {
         let mut h_int = false;
 
         if self.scanline < active_h {
-            // Active display — render this line.
-            // In interlace mode 1 each frame renders only its field (even or odd lines).
-            // Non-rendered lines retain the previous frame's content (persistence effect).
+            // Active display — render this line. Interlaced modes also draw
+            // every line in every frame; only the field shown changes.
             if self.regs.display_enabled() {
-                let should_render = match self.regs.interlace_mode() {
-                    1 | 2 => (self.scanline % 2) == (self.frame % 2) as u32,
-                    _     => true,
-                };
-                if should_render {
-                    self.render_scanline(self.scanline);
-                }
+                self.render_scanline(self.scanline);
+            } else {
+                self.sprite_dot_overflow = false;
             }
 
             // H-interrupt
@@ -521,6 +514,16 @@ impl Vdp {
         }
     }
 
+    /// 1 in interlace mode 2, which doubles the vertical resolution (tiles are
+    /// 8x16 pixels), else 0.
+    fn double_shift(&self) -> u32 { (self.regs.interlace_mode() == 2) as u32 }
+
+    /// Picture row shown on `line`. In interlace mode 2 odd and even frames
+    /// show alternate rows of a picture twice as high.
+    fn picture_row(&self, line: u32) -> u32 {
+        if self.double_shift() == 0 { line } else { line * 2 + (self.frame & 1) as u32 }
+    }
+
     /// Render one scroll plane (A or B) for one scanline into the layer buffer.
     /// `skip`: optional pixel range `[x0, x1)` to leave untouched (used to exclude
     /// the window region when rendering plane A).
@@ -538,27 +541,33 @@ impl Vdp {
         let hscroll = self.get_hscroll(plane_a, line);
         let (lo, hi) = if plane_a { (PRIO_PLANE_A_LO, PRIO_PLANE_A_HI) } else { (PRIO_PLANE_B_LO, PRIO_PLANE_B_HI) };
 
+        let double = self.double_shift();
+        let picture_row = self.picture_row(line);
+
         // One tile at a time, also stopping where the vertical scroll can change.
         let mut px = start;
         while px < end {
             let vscroll = self.get_vscroll(plane_a, px as u32);
             let x = (px as u32).wrapping_sub(hscroll) % (plane_w * 8);
-            let y = line.wrapping_add(vscroll) % (plane_h * 8);
+            let y = (picture_row + vscroll) % (plane_h * 8 << double);
             let run = (8 - x as usize % 8).min(16 - px % 16).min(end - px);
 
-            let nt_idx = (y / 8 * plane_w + x / 8) as u16;
+            let nt_idx = ((y >> (3 + double)) * plane_w + x / 8) as u16;
             let entry = self.vram.read_word(plane_base.wrapping_add(nt_idx * 2));
-            let row = self.tile_row(entry, y % 8) << (x % 8 * 4);
+            let row = self.tile_row(entry, y % (8 << double)) << (x % 8 * 4);
             draw_tile(&mut layer[px..px + run], row, entry, lo, hi);
             px += run;
         }
     }
 
-    /// The 8 pixels of row `y` (0-7) of the tile named by a nametable entry,
-    /// flipped as it asks; leftmost pixel in the top 4 bits.
+    /// The 8 pixels of row `y` of the tile named by a nametable entry, flipped
+    /// as it asks; leftmost pixel in the top 4 bits. Tiles have 8 rows, or 16
+    /// in interlace mode 2.
     fn tile_row(&self, entry: u16, y: u32) -> u32 {
-        let y = if entry & 0x1000 != 0 { 7 - y } else { y };
-        let row = self.vram.read_long((entry & 0x07FF) * 32 + y as u16 * 4);
+        let double = self.double_shift();
+        let y = if entry & 0x1000 != 0 { (8 << double) - 1 - y } else { y };
+        let tile = (entry & (0x07FF >> double)) << (5 + double);
+        let row = self.vram.read_long(tile + y as u16 * 4);
         if entry & 0x0800 != 0 { mirror(row) } else { row }
     }
 
@@ -588,10 +597,11 @@ impl Vdp {
     fn render_window(&self, line: u32, layer: &mut [Pixel], x0: usize, x1: usize) {
         let row_base = (self.regs.window_base() as u16)
             .wrapping_add((line / 8 * self.regs.window_width_cells() * 2) as u16);
+        let y = self.picture_row(line) % (8 << self.double_shift());
         for (cell, out) in layer[x0..x1].chunks_mut(8).enumerate() {
             let entry = self.vram.read_word(row_base.wrapping_add((x0 / 8 + cell) as u16 * 2));
             // Transparent window pixels leave plane B content intact.
-            draw_tile(out, self.tile_row(entry, line % 8), entry, PRIO_PLANE_A_LO, PRIO_PLANE_A_HI);
+            draw_tile(out, self.tile_row(entry, y), entry, PRIO_PLANE_A_LO, PRIO_PLANE_A_HI);
         }
     }
 
@@ -621,123 +631,114 @@ impl Vdp {
         match self.regs.vscroll_mode() {
             VScrollMode::FullScreen => {
                 let idx = if plane_a { 0 } else { 1 };
-                (self.vsram.0[idx] & 0x03FF) as u32
+                (self.vsram.0[idx] & 0x07FF) as u32
             }
 
             VScrollMode::Per2Cell => {
                 let pair = (col / 16) as usize;
-                (self.vsram.get(!plane_a, pair) & 0x03FF) as u32
+                (self.vsram.get(!plane_a, pair) & 0x07FF) as u32
             }
         }
     }
 
-    /// Render sprites for one scanline.
+    /// Render sprites for one scanline. Sprites are first combined among
+    /// themselves, where the earliest in the list wins whatever its priority,
+    /// and the result is then placed between the planes.
     fn render_sprites(&mut self, line: u32, layer: &mut [Pixel], shi_active: bool) {
-        let sprite_base = self.regs.sprite_base() as u16;
-        let w = self.screen_w as usize;
-        let mut sprites_this_line = 0u32;
-        let mut pixels_this_line  = 0u32;
-        let max_sprites = if self.regs.is_h40() { 20 } else { 16 };
-        let max_pixels  = if self.regs.is_h40() { 320 } else { 256 };
+        /// Marks a high-priority pixel in the sprite buffer. The low bits are
+        /// the CRAM index, which is never 0 for a drawn pixel.
+        const HIGH: u16 = 0x100;
 
-        // Walk sprite list (max 80 sprites, terminated by link=0 or after 80)
-        let mut idx = 0usize;
-        let mut visited = [false; 80];
+        let base = self.regs.sprite_base() as u16;
+        let (max_listed, max_on_line, max_dots) =
+            if self.regs.is_h40() { (80, 20, 320) } else { (64, 16, 256) };
+        let double = self.double_shift();
+        let picture_row = self.picture_row(line) as i32;
 
-        loop {
-            if idx >= 80 || visited[idx] { break; }
-            visited[idx] = true;
+        let mut buffer = [0u16; MAX_WIDTH];
+        let mut on_line = 0;
+        let mut dots = 0;
+        // A sprite at X=0 hides itself and the rest of the line, but only after
+        // a sprite elsewhere, or if the line before ran out of pixels.
+        let mut can_mask = line != 0 && self.sprite_dot_overflow;
+        let mut masked = false;
 
-            let entry_addr = sprite_base.wrapping_add(idx as u16 * 8);
-            // Word 0: Y pos (top of sprite − 128)
-            let y_raw  = self.vram.read_word(entry_addr) & 0x1FF;
-            let y_top  = y_raw as i32 - 128;
-            // Word 1: size & link
-            let word1  = self.vram.read_word(entry_addr + 2);
-            let h_cells = ((word1 >> 8) & 3) as i32 + 1; // 1–4 cells
-            let w_cells = ((word1 >> 10) & 3) as i32 + 1;
-            let link    = (word1 & 0x7F) as usize;
-            // Word 2: attributes (priority, palette, flip, tile)
-            let attr   = self.vram.read_word(entry_addr + 4);
-            let priority = ((attr >> 15) & 1) as u8;
-            let palette  = ((attr >> 13) & 3) as u8;
-            let vflip    = (attr >> 12) & 1 != 0;
-            let hflip    = (attr >> 11) & 1 != 0;
-            let tile_idx = (attr & 0x07FF) as u32;
-            // Word 3: X pos − 128
-            let x_raw  = self.vram.read_word(entry_addr + 6) & 0x1FF;
-            let x_left = x_raw as i32 - 128;
+        let mut idx = 0;
+        for _ in 0..max_listed {
+            let at = base.wrapping_add(idx * 8);
+            let size = self.vram.read_word(at.wrapping_add(2));
+            let rows = ((size >> 8 & 3) as i32 + 1) * (8 << double);
+            let y = (self.vram.read_word(at) & (0x1FF << double | double as u16)) as i32 - (128 << double);
 
-            let y_bottom = y_top + h_cells * 8;
-            let line_i = line as i32;
-
-            if line_i >= y_top && line_i < y_bottom {
-                // Sprite masking: the first sprite visible on this line with X=0
-                // suppresses all sprites for the remainder of the line.
-                if sprites_this_line == 0 && x_raw == 0 {
-                    return;
+            if (y..y + rows).contains(&picture_row) {
+                if on_line == max_on_line {
+                    self.status |= STATUS_SOVR;
+                    break;
                 }
+                on_line += 1;
 
-                sprites_this_line += 1;
-                if sprites_this_line > 64 {
-                    self.status |= STATUS_SOVR; // sprite overflow
-                }
+                let attr = self.vram.read_word(at.wrapping_add(4));
+                let x = (self.vram.read_word(at.wrapping_add(6)) & 0x1FF) as i32;
+                if x != 0 { can_mask = true; } else if can_mask { masked = true; }
 
-                let sprite_row = if vflip {
-                    h_cells * 8 - 1 - (line_i - y_top)
-                } else {
-                    line_i - y_top
-                };
-                let tile_row_in_sprite = (sprite_row / 8) as u32;
-                let pixel_y = (sprite_row % 8) as u8;
+                // Hidden and off-screen pixels count towards the limit too.
+                let columns = (size >> 10 & 3) as i32 + 1;
+                let width = (columns * 8).min(max_dots - dots);
+                dots += width;
 
-                for cw in 0..w_cells as u32 {
-                    let tile_col = if hflip { w_cells as u32 - 1 - cw } else { cw };
-                    // Tiles are stored column-major within a sprite
-                    let tile_offset = tile_col * h_cells as u32 + tile_row_in_sprite;
-                    let tile = tile_idx + tile_offset;
-                    let tile_addr = (tile * 32) as u16;
-                    let mut row = self.vram.read_long(tile_addr + pixel_y as u16 * 4);
-                    if hflip { row = mirror(row); }
-
-                    for px in 0..8 {
-                        let colour = row >> 28;
-                        row <<= 4;
-                        let screen_x = x_left + (cw as i32) * 8 + px;
-                        if colour == 0 || screen_x < 0 || screen_x >= w as i32 { continue; }
-
-                        pixels_this_line += 1;
-                        if pixels_this_line > max_pixels {
-                            self.status |= STATUS_SOVR;
-                            continue;
+                if !masked && width > 0 {
+                    let row = picture_row - y;
+                    let row = if attr & 0x1000 != 0 { rows - 1 - row } else { row } as u32;
+                    let tag = (attr >> 13 & 3) << 4 | if attr & 0x8000 != 0 { HIGH } else { 0 };
+                    let mut pixels = 0;
+                    for px in 0..width {
+                        if px % 8 == 0 {
+                            // Tiles are stored column by column within a sprite.
+                            let column = if attr & 0x0800 != 0 { columns - 1 - px / 8 } else { px / 8 };
+                            let tile = attr
+                                .wrapping_add((column * (rows >> (3 + double))) as u16)
+                                .wrapping_add((row >> (3 + double)) as u16);
+                            // The row is already flipped vertically.
+                            pixels = self.tile_row(tile & 0x07FF | attr & 0x0800, row % (8 << double));
                         }
-
-                        let pixel = &mut layer[screen_x as usize];
-
-                        // SHI operator sprites (palette 3, colour 14/15): modify
-                        // shadow state for the underlying pixel but are not drawn.
-                        if shi_active && palette == 3 && colour >= 14 {
-                            let state = if colour == 14 { SHI_HIGHLIGHT } else { SHI_SHADOW };
-                            *pixel = *pixel & !(3 << PIXEL_SHI_SHIFT) | (state as Pixel) << PIXEL_SHI_SHIFT;
-                            continue;
-                        }
-
-                        let existing = *pixel >> PIXEL_PRIO_SHIFT;
-                        if existing != PRIO_BG as Pixel {
-                            self.status |= STATUS_SCOL;
-                        }
-
-                        let prio = if priority != 0 { PRIO_SPRITE_HI } else { PRIO_SPRITE_LO };
-                        if prio as Pixel > existing {
-                            *pixel = draw_pixel(*pixel, colour, attr, prio);
-                        }
+                        let colour = (pixels >> 28) as u16;
+                        pixels <<= 4;
+                        if colour == 0 { continue; }
+                        let Some(out) = usize::try_from(x - 128 + px).ok()
+                            .filter(|&at| at < layer.len()).map(|at| &mut buffer[at]) else { continue };
+                        if *out != 0 { self.status |= STATUS_SCOL; } else { *out = tag | colour; }
                     }
                 }
             }
 
-            if sprites_this_line >= max_sprites as u32 { break; }
-            if link == 0 { break; }
-            idx = link;
+            idx = size & 0x7F;
+            if idx == 0 || idx >= max_listed { break; }
+        }
+        self.sprite_dot_overflow = dots >= max_dots;
+        if on_line == 0 { return; }
+
+        for (pixel, &sprite) in layer.iter_mut().zip(&buffer) {
+            if sprite == 0 { continue; }
+            let high = sprite & HIGH != 0;
+            let prio = if high { PRIO_SPRITE_HI } else { PRIO_SPRITE_LO } as Pixel;
+            if prio <= *pixel >> PIXEL_PRIO_SHIFT { continue; }
+
+            let colour = sprite & 0x3F;
+            let state = *pixel >> PIXEL_SHI_SHIFT & 3;
+            let with_state = |pixel: Pixel, state: Pixel| {
+                pixel & !(3 << PIXEL_SHI_SHIFT) | state << PIXEL_SHI_SHIFT
+            };
+            *pixel = match colour {
+                // Shadow/highlight operators only change what is behind them:
+                // one step brighter, or into shadow.
+                0x3E if shi_active => with_state(*pixel, state + 1),
+                0x3F if shi_active => with_state(*pixel, SHI_SHADOW as Pixel),
+                _ => {
+                    // Colour 14 of the other palettes is never shadowed.
+                    let state = if high || colour & 0xF == 14 { SHI_NORMAL as Pixel } else { state };
+                    with_state(prio << PIXEL_PRIO_SHIFT | colour, state)
+                }
+            };
         }
     }
 
@@ -746,7 +747,7 @@ impl Vdp {
     pub fn screen_width(&self)  -> u32 { self.screen_w }
     pub fn screen_height(&self) -> u32 { self.screen_h }
     pub fn is_v_blank(&self)    -> bool { self.status & STATUS_V_BLANK != 0 }
-    pub fn is_h_blank(&self)    -> bool { false } // simplified
+    pub fn is_h_blank(&self)    -> bool { self.h_blank_status() != 0 }
 
     pub fn vram_addr(&self) -> u16 { self.vram_addr }
     pub fn access_mode(&self) -> AccessMode { self.access_mode }
@@ -1303,38 +1304,156 @@ mod tests {
 
     // ── Step 7: Sprite masking ────────────────────────────────────────────────
 
-    #[test]
-    fn sprite_mask_at_x0_suppresses_all_sprites() {
+    /// H32 with the display on, sprite table at 0xF000, and tiles 1-15 solid in
+    /// the colour of their number. Colour n of palette 0 is red level n / 2.
+    fn sprite_scene() -> Vdp {
         let mut vdp = Vdp::new();
-        vdp.write_ctrl(0x8140); // display enable
-        vdp.write_ctrl(0x8F02); // auto-inc=2
+        vdp.write_ctrl(0x8140);
+        vdp.write_ctrl(0x8578);
+        vdp.write_ctrl(0x8402); // planes away from the tiles
+        vdp.write_ctrl(0x8230);
+        for c in 1..16 { write_solid_tile(&mut vdp, c, c as u8); }
+        for c in 0..64 { vdp.cram.0[c] = (c as u16 % 16) & 0xE; }
+        vdp.status = 0;
+        vdp
+    }
 
-        // CRAM[1]=red
-        vdp.write_ctrl(0xC000); vdp.write_ctrl(0x0000);
-        vdp.write_data(0x0000); vdp.write_data(0x000E);
+    /// Sprite `i` of a list that ends with it, on line 0. `size` is WWHH.
+    fn put_sprite(vdp: &mut Vdp, i: u16, x: u16, size: u16, attr: u16) {
+        if i > 0 {
+            let before = 0xF000 + (i - 1) * 8 + 2;
+            let word = vdp.vram.read_word(before);
+            vdp.vram.write_word(before, word | i);
+        }
+        for (n, word) in [128, size << 8, attr, x].into_iter().enumerate() {
+            vdp.vram.write_word(0xF000 + i * 8 + n as u16 * 2, word);
+        }
+    }
 
-        // Sprite 0: masking sprite — Y=128 (line 0), X=0 (mask trigger), link→1
-        // Sprite 1: normal sprite  — Y=128, X=128 (screen X=0), red tile
-        write_solid_tile(&mut vdp, 1, 1); // tile 1 = colour 1 (red)
+    fn red_at(vdp: &Vdp, x: usize) -> u8 { vdp.framebuffer[x * 4] }
 
-        // Sprite 0 at table offset 0
-        vdp.vram.write_word(0x0000, 128);    // Y=0
-        vdp.vram.write_word(0x0002, 0x0101); // h=1,w=1 link→sprite 1
-        vdp.vram.write_word(0x0004, 0x6000); // pal=3,tile=0 (irrelevant)
-        vdp.vram.write_word(0x0006, 0x0000); // X=0 → MASK
+    fn red(level: u16) -> u8 { Cram::to_rgba(level & 0xE)[0] }
 
-        // Sprite 1 at table offset 8
-        vdp.vram.write_word(0x0008, 128);    // Y=0
-        vdp.vram.write_word(0x000A, 0x0100); // h=1,w=1 link=0
-        vdp.vram.write_word(0x000C, 0x0021); // pal=0, tile=1 (red)
-        vdp.vram.write_word(0x000E, 128);    // X=128 → screen X=0
-
+    #[test]
+    fn x0_sprite_masks_only_after_another_sprite() {
+        let mut vdp = sprite_scene();
+        put_sprite(&mut vdp, 0, 0, 0, 2);
+        put_sprite(&mut vdp, 1, 128, 0, 4);
+        put_sprite(&mut vdp, 2, 0, 0, 2);
+        put_sprite(&mut vdp, 3, 136, 0, 6);
         vdp.render_scanline(0);
+        assert_eq!(red_at(&vdp, 0), red(4), "an X=0 sprite that comes first masks nothing");
+        assert_eq!(red_at(&vdp, 8), 0, "a later one does");
+    }
 
-        // Because sprite 0 is a mask (x_raw=0), sprite 1 must not draw.
-        // Pixel 0 stays background (black = 0).
-        assert_eq!(vdp.framebuffer[0], 0x00, "masked: no sprite should draw");
-        assert_eq!(vdp.framebuffer[1], 0x00);
+    #[test]
+    fn x0_sprite_masks_after_a_line_that_ran_out_of_pixels() {
+        let mut vdp = sprite_scene();
+        put_sprite(&mut vdp, 0, 0, 0, 2);
+        put_sprite(&mut vdp, 1, 128, 0, 4);
+        vdp.sprite_dot_overflow = true;
+        vdp.render_scanline(1);
+        assert_eq!(red_at(&vdp, 256), 0);
+        vdp.render_scanline(1);
+        assert_eq!(red_at(&vdp, 256), red(4), "the line before was not full this time");
+    }
+
+    #[test]
+    fn collision_needs_two_sprites() {
+        let mut vdp = sprite_scene();
+        write_nt_entry(&mut vdp, 0x4000, 32, 0, 0, 1);
+        put_sprite(&mut vdp, 0, 128, 0, 4);
+        vdp.render_scanline(0);
+        assert_eq!(vdp.status & STATUS_SCOL, 0, "a plane is not a collision");
+        put_sprite(&mut vdp, 1, 135, 0, 6);
+        vdp.render_scanline(0);
+        assert_eq!(vdp.status & STATUS_SCOL, STATUS_SCOL);
+    }
+
+    #[test]
+    fn first_sprite_wins_even_against_high_priority() {
+        let mut vdp = sprite_scene();
+        put_sprite(&mut vdp, 0, 128, 0, 4);
+        put_sprite(&mut vdp, 1, 128, 0, 0x8006);
+        vdp.render_scanline(0);
+        assert_eq!(red_at(&vdp, 0), red(4));
+    }
+
+    #[test]
+    fn overflow_flag_is_set_by_the_17th_sprite() {
+        let mut vdp = sprite_scene();
+        for i in 0..16 { put_sprite(&mut vdp, i, 128 + i * 8, 0, 4); }
+        vdp.render_scanline(0);
+        assert_eq!((vdp.status & STATUS_SOVR, red_at(&vdp, 127)), (0, red(4)));
+        put_sprite(&mut vdp, 16, 128 + 16 * 8, 0, 4);
+        vdp.render_scanline(0);
+        assert_eq!((vdp.status & STATUS_SOVR, red_at(&vdp, 128)), (STATUS_SOVR, 0));
+    }
+
+    #[test]
+    fn hidden_sprite_pixels_count_towards_the_limit() {
+        let mut vdp = sprite_scene();
+        // Seven transparent 32-pixel sprites off screen leave 32 of 256 pixels.
+        for i in 0..7 { put_sprite(&mut vdp, i, 1, 0b1100, 0x100); }
+        put_sprite(&mut vdp, 7, 128, 0, 4);
+        put_sprite(&mut vdp, 8, 136, 0, 4);
+        put_sprite(&mut vdp, 9, 144, 0, 4);
+        put_sprite(&mut vdp, 10, 152, 0, 4);
+        put_sprite(&mut vdp, 11, 160, 0, 4);
+        vdp.render_scanline(0);
+        assert_eq!((red_at(&vdp, 31), red_at(&vdp, 32)), (red(4), 0));
+        assert!(vdp.sprite_dot_overflow);
+    }
+
+    #[test]
+    fn shadow_and_highlight_rules() {
+        let mut vdp = sprite_scene();
+        vdp.write_ctrl(0x8C08);
+        vdp.cram.0[0] = 0x0008; // backdrop
+        let (normal, shadow) = (red(8), red(8) >> 1);
+        let plane = vdp.regs.plane_b_base() as u16;
+        write_nt_entry(&mut vdp, plane, 32, 1, 0, 0x8000 | 0x100); // transparent, high priority
+        put_sprite(&mut vdp, 0, 128 + 4, 0, 0x6000 | 14); // highlight pixels 4-11
+        put_sprite(&mut vdp, 1, 128 + 12, 0, 0x6000 | 15); // shadow pixels 12-19
+        put_sprite(&mut vdp, 2, 128 + 24, 0, 14); // colour 14 is never shadowed
+        put_sprite(&mut vdp, 3, 128 + 32, 0, 12);
+        vdp.render_scanline(0);
+        assert_eq!(red_at(&vdp, 0), shadow);
+        assert_eq!(red_at(&vdp, 4), normal, "highlight lifts shadow by one step only");
+        assert_eq!(red_at(&vdp, 8), normal.saturating_add(128), "a transparent high-priority tile ends the shadow");
+        assert_eq!(red_at(&vdp, 12), shadow);
+        assert_eq!(red_at(&vdp, 24), red(14));
+        assert_eq!(red_at(&vdp, 32), red(12) >> 1);
+        // Operators do not reach pixels in front of them.
+        write_nt_entry(&mut vdp, plane, 32, 1, 0, 0x8000 | 8);
+        vdp.render_scanline(0);
+        assert_eq!((red_at(&vdp, 8), red_at(&vdp, 12)), (red(8), red(8)));
+    }
+
+    #[test]
+    fn interlace_mode_2_shows_alternate_rows_of_tall_tiles() {
+        let mut vdp = sprite_scene();
+        vdp.write_ctrl(0x8C06);
+        write_solid_tile(&mut vdp, 1, 0); // now the lower half of the empty tile 0
+        // Tile 32 is now at 32 * 64: row n has colour n.
+        for row in 0..16u16 {
+            let word = row * 0x1111;
+            vdp.vram.write_word(0x800 + row * 4, word);
+            vdp.vram.write_word(0x802 + row * 4, word);
+        }
+        write_nt_entry(&mut vdp, 0x4000, 32, 0, 0, 32);
+        put_sprite(&mut vdp, 0, 136, 0, 32 | 0x1000); // upside down
+        vdp.vram.write_word(0xF000, 256);
+        for frame in 0..2 {
+            vdp.frame = frame;
+            for line in 0..8 {
+                vdp.render_scanline(line);
+                let row = line as u16 * 2 + frame as u16;
+                let at = line as usize * 256;
+                assert_eq!(red_at(&vdp, at), red(row));
+                assert_eq!(red_at(&vdp, at + 8), red(15 - row));
+            }
+        }
     }
 
     #[test]
@@ -1373,25 +1492,13 @@ mod tests {
     }
 
     #[test]
-    fn interlace_mode1_skips_wrong_field() {
+    fn interlace_mode1_draws_every_line_in_every_frame() {
         let mut vdp = Vdp::new();
-        // Enable display + interlace mode 1 (R12 bit1)
-        vdp.write_ctrl(0x8140); // R1 = display enable
-        vdp.write_ctrl(0x8C02); // R12 = 0x02 (interlace mode 1)
-
-        // Paint framebuffer line 0 with a sentinel colour so we can detect overwrites
-        vdp.framebuffer[0] = 0xAB;
-
-        // frame=0 → renders even lines (scanline % 2 == 0)
-        // scanline=0 is even → should render (overwrite sentinel)
-        vdp.step_scanline(); // scanline 0 in frame 0
-        // Framebuffer line 0 was overwritten (background = black = 0x00)
-        assert_eq!(vdp.framebuffer[0], 0x00, "even line in even frame must render");
-
-        // Advance to scanline 1 — odd line, frame 0 → should NOT render
-        vdp.framebuffer[256 * 4] = 0xCD; // sentinel at row 1
-        vdp.step_scanline(); // scanline 1 in frame 0
-        assert_eq!(vdp.framebuffer[256 * 4], 0xCD, "odd line in even frame must not render");
+        vdp.write_ctrl(0x8140);
+        vdp.write_ctrl(0x8C02);
+        vdp.framebuffer.fill(0xAB);
+        for _ in 0..224 { vdp.step_scanline(); }
+        assert!(vdp.framebuffer.iter().all(|&b| b != 0xAB));
     }
 
     // ── Step 9: FIFO timing ───────────────────────────────────────────────────
