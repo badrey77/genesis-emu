@@ -217,8 +217,7 @@ impl Vdp {
         self.framebuffer.resize(self.screen_w as usize * self.picture_height() as usize * 4, 0);
     }
 
-    /// Switch between one and two picture rows per line, keeping what is shown:
-    /// it stays visible while the display is off.
+    /// Switch between one and two picture rows per line, keeping what is shown.
     fn set_tall(&mut self, tall: bool) {
         if tall == self.tall { return; }
         self.tall = tall;
@@ -447,6 +446,7 @@ impl Vdp {
                 self.render_scanline(self.scanline);
             } else {
                 self.sprite_dot_overflow = [false; 2];
+                self.blank_line(self.scanline);
             }
 
             // H-interrupt
@@ -517,14 +517,27 @@ impl Vdp {
         }
     }
 
+    fn backdrop(&self) -> [u8; 4] {
+        Cram::to_rgba(self.cram.0[self.regs.raw[7] as usize & 63])
+    }
+
+    /// Show the backdrop colour, as the VDP does while the display is off.
+    fn blank_line(&mut self, line: u32) {
+        let colour = self.backdrop();
+        let bytes = self.screen_w as usize * 4 << self.tall as u32;
+        let start = line as usize * bytes;
+        if let Some(rows) = self.framebuffer.get_mut(start..start + bytes) {
+            for pixel in rows.chunks_exact_mut(4) { pixel.copy_from_slice(&colour); }
+        }
+    }
+
     /// Render `line` of the current field into a row of the framebuffer.
     fn render_row(&mut self, line: u32, out_row: u32) {
         let w = self.screen_w as usize;
         let shi_active = self.regs.mode4().contains(Mode4::SHI);
 
         // The backdrop colour is shown even when it is colour 0 of its palette.
-        let bg_idx = (self.regs.bg_palette() as usize * 16 + self.regs.bg_colour() as usize) & 63;
-        let bg_col = Cram::to_rgba(self.cram.0[bg_idx]);
+        let bg_col = self.backdrop();
 
         // Shadow is the default state while shadow/highlight mode is on.
         let empty = if shi_active { SHI_SHADOW } else { SHI_NORMAL };
@@ -1522,26 +1535,40 @@ mod tests {
     }
 
     #[test]
+    fn lines_with_the_display_off_show_the_backdrop() {
+        for mode in [0x8C00, 0x8C06] {
+            let mut vdp = sprite_scene();
+            vdp.cram.0[0x25] = 0x0E0;
+            vdp.write_ctrl(0x8725);
+            vdp.write_ctrl(mode);
+            vdp.framebuffer.fill(0xAB);
+            vdp.step_scanline();
+            vdp.framebuffer.fill(0xAB);
+            vdp.write_ctrl(0x8100);
+            for _ in 1..10 { vdp.step_scanline(); }
+            let bytes = 1024 * (vdp.picture_height() / 224) as usize;
+            let green = Cram::to_rgba(0x0E0);
+            assert!(vdp.framebuffer[bytes..bytes * 10].chunks(4).all(|p| p == green));
+            assert!(vdp.framebuffer[..bytes].iter().chain(&vdp.framebuffer[bytes * 10..]).all(|&b| b == 0xAB));
+        }
+    }
+
+    #[test]
     fn leaving_interlace_mode_2_keeps_the_picture() {
         let mut vdp = sprite_scene();
         let frame = |vdp: &mut Vdp| for _ in 0..262 { vdp.step_scanline(); };
         frame(&mut vdp);
         let before = vdp.framebuffer.clone();
-        // With the display off nothing is drawn, only converted.
-        vdp.write_ctrl(0x8100);
         vdp.write_ctrl(0x8C06);
         assert_eq!(vdp.picture_height(), 224, "not before the next frame");
-        frame(&mut vdp);
+        vdp.set_tall(true);
         assert_eq!(vdp.picture_height(), 448);
         for (y, row) in vdp.framebuffer.chunks(256 * 4).enumerate() {
             assert!(*row == before[y / 2 * 1024..][..1024]);
         }
-        vdp.write_ctrl(0x8C00);
-        frame(&mut vdp);
+        vdp.set_tall(false);
         assert!(vdp.framebuffer == before);
         // Left halfway through a frame, the rest is drawn with doubled rows.
-        vdp.write_ctrl(0x8140);
-        vdp.write_ctrl(0x8C06);
         for _ in 0..100 { vdp.step_scanline(); }
         vdp.write_ctrl(0x8C00);
         for _ in 100..262 { vdp.step_scanline(); }
