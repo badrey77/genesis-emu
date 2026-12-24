@@ -27,8 +27,9 @@ const MOD_DEPTH: f64 = 4.0;
 /// Detune in cents for DT values 0-7 (4-7 mirror 0-3 with opposite sign).
 const DETUNE_CENTS: [f64; 8] = [0.0, 3.0, 6.0, 12.0, 0.0, -3.0, -6.0, -12.0];
 
-/// LFO frequency in Hz for each rate setting (Yamaha manual figures).
-const LFO_HZ: [f64; 8] = [3.98, 5.56, 6.02, 6.37, 6.88, 9.63, 48.1, 72.2];
+/// Chip samples per LFO step for each rate setting; 128 steps make one cycle.
+/// (The manual lists frequencies for an 8 MHz chip; the Genesis runs at 7.67 MHz.)
+const LFO_SAMPLES_PER_STEP: [f64; 8] = [108.0, 77.0, 71.0, 67.0, 62.0, 44.0, 8.0, 5.0];
 
 /// Peak vibrato deviation in cents for each PMS value.
 const PMS_CENTS: [f64; 8] = [0.0, 3.4, 6.7, 10.0, 14.0, 20.0, 40.0, 80.0];
@@ -426,8 +427,12 @@ impl Ym2612 {
     }
 
     fn write_reg(&mut self, part: u8, addr: u8, data: u8) {
-        // Channel index (0-5): part*3 + (addr & 3), clamped to 2 within part.
-        let ch = (part as usize * 3) + (addr as usize & 0x03).min(2);
+        // Global registers exist only in part 0, and each group of four
+        // channel registers has an unused last slot.
+        let unused = if addr < 0x30 { part != 0 } else { addr & 3 == 3 };
+        if unused { return; }
+        // Channel index 0-5 (only meaningful for addr >= 0x30).
+        let ch = part as usize * 3 + (addr as usize & 3).min(2);
         // Operator index: addr[3:2] maps 0→OP1, 1→OP3, 2→OP2, 3→OP4.
         let op = match (addr >> 2) & 0x03 {
             0 => 0,
@@ -532,7 +537,8 @@ impl Ym2612 {
 
         let lfo = self.lfo_enable.then_some(self.lfo_phase);
         if self.lfo_enable {
-            self.lfo_phase = (self.lfo_phase + LFO_HZ[self.lfo_rate as usize] / host_rate).fract();
+            let hz = YM_RATE / (128.0 * LFO_SAMPLES_PER_STEP[self.lfo_rate as usize]);
+            self.lfo_phase = (self.lfo_phase + hz / host_rate).fract();
         }
 
         for (i, ch) in self.channels.iter_mut().enumerate() {
@@ -868,8 +874,17 @@ mod tests {
     }
 
     #[test]
+    fn writes_to_unused_registers_are_ignored() {
+        let mut ym = Ym2612::new();
+        ym.write(0, 0x33, 0x0F); // no channel in slot 3
+        assert_eq!(ym.channels[2].ops[0].mult, 1);
+        ym.write(1, 0x2B, 0x80); // DAC enable exists in part 0 only
+        assert!(!ym.dac_enable);
+    }
+
+    #[test]
     fn lfo_rates() {
-        for (rate, hz) in [3.98, 5.56, 6.02, 6.37, 6.88, 9.63, 48.1, 72.2].into_iter().enumerate() {
+        for (rate, hz) in [3.85, 5.40, 5.86, 6.21, 6.71, 9.46, 52.0, 83.2].into_iter().enumerate() {
             let mut ym = Ym2612::new();
             ym.write(0, 0x22, 0x08 | rate as u8);
             let mut wraps = 0;

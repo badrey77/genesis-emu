@@ -261,7 +261,9 @@ impl Apu {
             self.sample_clock -= self.z80_clock;
             self.drain_psg_writes();
             self.drain_ym_writes();
-            let rate = self.sample_rate as f64;
+            // The chips assume NTSC clocks. Running them slower is the same as
+            // sampling them proportionally faster.
+            let rate = self.sample_rate as f64 * NTSC_Z80_CLOCK as f64 / self.z80_clock as f64;
             // PSG is halved for headroom.
             let psg = self.psg.next_sample(rate) / 2;
             let [l, r] = self.ym.next_sample(rate);
@@ -476,5 +478,19 @@ mod tests {
             let frames = apu.take_audio().len() / 2;
             assert!((47_985..=48_000).contains(&frames), "{frames}");
         }
+    }
+
+    #[test]
+    fn pal_clock_lowers_pitch() {
+        let edges = |clock: u32| {
+            let mut apu = Apu::new();
+            apu.set_z80_clock(clock);
+            for byte in [0x80, 0x04, 0x90] { apu.psg.write(byte); } // period 64, full volume
+            for _ in 0..10 { apu.run(clock / 10); }
+            let left: Vec<i16> = apu.take_audio().into_iter().step_by(2).collect();
+            left.windows(2).filter(|w| w[0] == 0 && w[1] > 0).count() as f64
+        };
+        let ratio = edges(3_546_895) / edges(NTSC_Z80_CLOCK);
+        assert!((ratio - 0.99088).abs() < 0.001, "{ratio}");
     }
 }
