@@ -19,8 +19,8 @@ pub use ym2612::Ym2612;
 use std::sync::Arc;
 use iz80::{Cpu, Machine};
 
-/// Z80 clock, NTSC (master clock / 15).
-const Z80_CLOCK: u32 = 3_579_545;
+/// Z80 clock of an NTSC console (master clock / 15), the default.
+const NTSC_Z80_CLOCK: u32 = 3_579_545;
 
 // ── Z80 bus ───────────────────────────────────────────────────────────────────
 
@@ -198,6 +198,8 @@ pub struct Apu {
     /// True while the 68K is holding the Z80 in reset.
     pub in_reset: bool,
     sample_rate: u32,
+    /// Z80 clock in Hz; differs between NTSC and PAL consoles.
+    z80_clock: u32,
     /// Cycles already run beyond what `run` was asked for.
     overrun: u32,
     /// Progress towards the next output sample, in units of 1/sample_rate cycles.
@@ -215,6 +217,7 @@ impl Apu {
             bus_req: false,
             in_reset: true,
             sample_rate: 44_100,
+            z80_clock: NTSC_Z80_CLOCK,
             overrun: 0,
             sample_clock: 0,
             audio: Vec::new(),
@@ -225,6 +228,9 @@ impl Apu {
 
     /// Set the output sample rate in Hz.
     pub fn set_sample_rate(&mut self, hz: u32) { self.sample_rate = hz; }
+
+    /// Set the Z80 clock in Hz.
+    pub fn set_z80_clock(&mut self, hz: u32) { self.z80_clock = hz; }
 
     /// Drive the Z80 /INT line.
     pub fn set_int(&mut self, active: bool) { self.z80.int_line = active; }
@@ -251,8 +257,8 @@ impl Apu {
     /// the sample where they happened (sample playback depends on this).
     fn advance_audio(&mut self, cycles: u32) {
         self.sample_clock += cycles * self.sample_rate;
-        while self.sample_clock >= Z80_CLOCK {
-            self.sample_clock -= Z80_CLOCK;
+        while self.sample_clock >= self.z80_clock {
+            self.sample_clock -= self.z80_clock;
             self.drain_psg_writes();
             self.drain_ym_writes();
             let rate = self.sample_rate as f64;
@@ -462,10 +468,13 @@ mod tests {
 
     #[test]
     fn one_second_of_cycles_gives_one_second_of_audio() {
-        let mut apu = Apu::new();
-        apu.set_sample_rate(48_000);
-        for _ in 0..1000 { apu.run(Z80_CLOCK / 1000); }
-        let frames = apu.take_audio().len() / 2;
-        assert!((47_990..=48_000).contains(&frames), "{frames}");
+        for clock in [NTSC_Z80_CLOCK, 3_546_895] {
+            let mut apu = Apu::new();
+            apu.set_sample_rate(48_000);
+            apu.set_z80_clock(clock);
+            for _ in 0..1000 { apu.run(clock / 1000); }
+            let frames = apu.take_audio().len() / 2;
+            assert!((47_985..=48_000).contains(&frames), "{frames}");
+        }
     }
 }

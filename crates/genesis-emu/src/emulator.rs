@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use genesis_audio::AudioOut;
 use genesis_core::rom::Rom;
-use genesis_cpu::{cpu::Cpu, system_bus::SystemBus};
+use genesis_cpu::{cpu::Cpu, system_bus::{ConsoleRegion, SystemBus}};
+use genesis_vdp::render::MASTER_CLOCKS_PER_LINE;
 
 use crate::output::save_png_from_rgba_fb;
 
@@ -28,7 +29,6 @@ pub(crate) struct Emulator {
     pub(crate) p1:    JoyInput,
     pub(crate) p2:    JoyInput,
     pub(crate) debug: bool,
-    pub(crate) cycles_per_line: u32,
     /// 68K cycles run past the end of the previous scanline.
     pub(crate) line_overrun: u32,
     pub(crate) frame_count:     u64,
@@ -70,12 +70,11 @@ impl Emulator {
         }
         bus.apu.set_sample_rate(audio.sample_rate());
         let cpu = Cpu::new(&mut bus).map_err(|e| e.to_string())?;
-        let cycles_per_line = 488;
         Ok(Emulator {
             cpu, bus, audio,
             p1: JoyInput::new(), p2: JoyInput::new(),
             debug: false,
-            cycles_per_line, line_overrun: 0, frame_count: 0, sram_path,
+            line_overrun: 0, frame_count: 0, sram_path,
             z80_debt: 0,
             diag_dump: false,
             diag_next_dump: Instant::now(),
@@ -87,7 +86,23 @@ impl Emulator {
 
     /// Real-time length of one frame at normal speed.
     pub(crate) fn frame_duration(&self) -> Duration {
-        Duration::from_nanos(1_000_000_000 / 60)
+        let vdp = &self.bus.vdp;
+        let clocks = (MASTER_CLOCKS_PER_LINE * vdp.total_lines()) as u64;
+        Duration::from_nanos(clocks * 1_000_000_000 / vdp.master_clock() as u64)
+    }
+
+    /// Override the console region chosen from the ROM header: "J", "U" or "E"
+    /// (PAL), in either case. Call before the first frame.
+    #[allow(dead_code)] // not wired to the command line yet
+    pub(crate) fn force_region(&mut self, code: &str) -> Result<(), String> {
+        let region = match code.to_ascii_uppercase().as_str() {
+            "J" => ConsoleRegion::Japan,
+            "U" => ConsoleRegion::Usa,
+            "E" => ConsoleRegion::Europe,
+            _ => return Err(format!("unknown region '{code}' (expected J, U or E)")),
+        };
+        self.bus.set_region(region);
+        Ok(())
     }
 
     /// Run one full frame. Returns true if V-blank fired.
@@ -97,10 +112,10 @@ impl Emulator {
         self.bus.joypad2.buttons  = self.p2.buttons;
         self.bus.joypad2.buttons6 = self.p2.buttons6;
 
-        let total_lines = self.bus.vdp.regs.total_lines();
+        let total_lines = self.bus.vdp.total_lines();
         let mut vblank_fired = false;
 
-        for _line in 0..total_lines {
+        for line in 0..total_lines {
             // 1. Advance VDP first so the CPU sees current-scanline status when it runs.
             //    Previously the CPU ran before step_scanline(), meaning it always read
             //    the V_BLANK flag one scanline late — breaking every vblank polling loop.
@@ -127,13 +142,16 @@ impl Emulator {
                 self.cpu.interrupt(4); // level 4 = HBlank
             }
 
-            // 3. Run 68K CPU for this scanline's worth of cycles.
+            // 3. Run 68K CPU for this scanline's worth of cycles. A line is
+            //    488 4/7 cycles (master / 7), so each line gets 488 or 489.
+            let clocks = line * MASTER_CLOCKS_PER_LINE;
+            let cycles_per_line = (clocks + MASTER_CLOCKS_PER_LINE) / 7 - clocks / 7;
             let mut line_cycles = self.line_overrun;
-            while line_cycles < self.cycles_per_line {
+            while line_cycles < cycles_per_line {
                 // DMA stall: CPU is frozen while a DMA transfer is in progress
                 if self.bus.dma_cycles_remaining > 0 {
                     let stall = self.bus.dma_cycles_remaining
-                        .min(self.cycles_per_line - line_cycles);
+                        .min(cycles_per_line - line_cycles);
                     line_cycles += stall;
                     self.bus.dma_cycles_remaining -= stall;
                     continue;
@@ -151,12 +169,12 @@ impl Emulator {
                 }
             }
 
-            self.line_overrun = line_cycles.saturating_sub(self.cycles_per_line);
+            self.line_overrun = line_cycles.saturating_sub(cycles_per_line);
 
             // 4. Run the Z80 and sound chips for the same line.
             //    Ratio: Z80_clk/68K_clk = 7/15. Fractional remainder carried
             //    forward in z80_debt so timing is exact across scanlines.
-            self.z80_debt += self.cycles_per_line * 7;
+            self.z80_debt += cycles_per_line * 7;
             let z80_cycles = self.z80_debt / 15;
             self.z80_debt %= 15;
             self.bus.apu.run(z80_cycles);
@@ -255,5 +273,56 @@ impl Emulator {
         } else {
             println!("BMP saved to {path}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A machine whose CPU runs `BRA *` forever.
+    fn emulator(region: &str) -> Emulator {
+        let mut raw = vec![0u8; 0x400];
+        raw[0x00..0x04].copy_from_slice(&0x00FF_FE00u32.to_be_bytes());
+        raw[0x04..0x08].copy_from_slice(&0x200u32.to_be_bytes());
+        raw[0x100..0x110].copy_from_slice(b"SEGA MEGA DRIVE ");
+        raw[0x1A4..0x1A8].copy_from_slice(&0x3FFu32.to_be_bytes());
+        raw[0x1F0..0x1F3].copy_from_slice(b"JUE");
+        raw[0x200..0x202].copy_from_slice(&[0x60, 0xFE]);
+        let mut emu = Emulator::new(&raw, None, Box::new(genesis_audio::NullOut)).unwrap();
+        emu.force_region(region).unwrap();
+        emu
+    }
+
+    #[test]
+    fn frame_rate_matches_console() {
+        for (region, hz) in [("U", 59.9227), ("J", 59.9227), ("e", 49.7015)] {
+            let rate = 1.0 / emulator(region).frame_duration().as_secs_f64();
+            assert!((rate - hz).abs() < 0.001, "{region}: {rate}");
+        }
+        assert!(emulator("U").force_region("X").is_err());
+    }
+
+    /// Audio generated must fill the real time the frames take.
+    #[test]
+    fn audio_keeps_up_with_frame_duration() {
+        for region in ["U", "E"] {
+            let mut emu = emulator(region);
+            emu.wav = Some(Vec::new());
+            for _ in 0..300 { emu.run_frame(); }
+            assert!(!emu.cpu.halted);
+            let samples = emu.wav.as_ref().unwrap().len() as f64 / 2.0;
+            let seconds = emu.frame_duration().as_secs_f64() * 300.0;
+            let rate = emu.audio.sample_rate() as f64;
+            assert!((samples / seconds - rate).abs() < 2.0, "{region}: {}", samples / seconds);
+        }
+    }
+
+    #[test]
+    fn ntsc_240_line_mode_keeps_running() {
+        let mut emu = emulator("U");
+        emu.bus.vdp.write_ctrl(0x8168); // display, V-int, 240 lines
+        for _ in 0..5 { assert!(emu.run_frame()); }
+        assert_eq!((emu.bus.vdp.frame, emu.bus.vdp.scanline), (5, 0));
     }
 }
