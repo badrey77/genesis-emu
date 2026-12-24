@@ -1,0 +1,12 @@
+/target/
+/diag/
+/.idea/
+/.claude/settings.local.json
+*.zip
+*.srm
+/trace.*
+/screenshot.ppm
+/nul.txt
+/disasm_out.txt
+# 194 MB; SingleStepTests/ProcessorTests 680x0/68000/v1. Used by crates/genesis-cpu/tests/harte.rs
+/crates/genesis-cpu/tests/gz/*.json.gz

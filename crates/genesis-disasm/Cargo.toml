@@ -1,0 +1,8 @@
+[package]
+name = "genesis-disasm"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+genesis-core = { path = "../genesis-core" }
+thiserror = { workspace = true }

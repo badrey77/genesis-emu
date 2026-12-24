@@ -1,0 +1,14 @@
+[package]
+name = "genesis-debugger"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "geodbg"
+path = "src/main.rs"
+
+[dependencies]
+genesis-core = { path = "../genesis-core" }
+genesis-cpu = { path = "../genesis-cpu" }
+genesis-disasm = { path = "../genesis-disasm" }
+thiserror = { workspace = true }
