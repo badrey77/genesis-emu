@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 /// Frames of play between rewind snapshots.
 pub(crate) const SNAPSHOT_INTERVAL: u32 = 3;
 
-const FAST_FORWARD_FRAMES: u32 = 4;
 const SPEEDS: [u32; 4] = [25, 50, 100, 200];
 const NORMAL: usize = 2;
 
@@ -54,13 +53,21 @@ pub(crate) enum Action {
 pub(crate) struct Speed {
     step: usize,
     paused: bool,
+    /// Frames per tick while fast-forwarding.
+    fast_forward_frames: u32,
     pub(crate) fast_forward: bool,
     pub(crate) rewinding: bool,
 }
 
 impl Speed {
-    pub(crate) fn new() -> Self {
-        Speed { step: NORMAL, paused: false, fast_forward: false, rewinding: false }
+    pub(crate) fn new(fast_forward_frames: u32) -> Self {
+        Speed {
+            step: NORMAL,
+            paused: false,
+            fast_forward_frames,
+            fast_forward: false,
+            rewinding: false,
+        }
     }
 
     pub(crate) fn slower(&mut self) { self.step = self.step.saturating_sub(1); }
@@ -74,7 +81,7 @@ impl Speed {
         } else if self.paused {
             Action::Paused
         } else if self.fast_forward {
-            Action::Run { frames: FAST_FORWARD_FRAMES }
+            Action::Run { frames: self.fast_forward_frames }
         } else {
             Action::Run { frames: (SPEEDS[self.step] / 100).max(1) }
         }
@@ -186,7 +193,7 @@ mod tests {
 
     #[test]
     fn speeds_run_at_their_rate_and_only_normal_has_sound() {
-        let mut s = Speed::new();
+        let mut s = Speed::new(4);
         assert_eq!((rate(&s), s.audio_enabled(), s.label()), (60, true, None));
         s.faster();
         s.faster();
@@ -205,7 +212,7 @@ mod tests {
 
     #[test]
     fn rewind_beats_pause_beats_fast_forward() {
-        let mut s = Speed::new();
+        let mut s = Speed::new(4);
         s.fast_forward = true;
         s.toggle_pause();
         assert_eq!((s.action(), s.audio_enabled()), (Action::Paused, false));

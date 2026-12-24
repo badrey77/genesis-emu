@@ -9,6 +9,10 @@ path = "src/main.rs"
 
 [dependencies]
 genesis-machine = { path = "../genesis-machine" }
+genesis-core = { path = "../genesis-core" }
 genesis-audio = { path = "../genesis-audio" }
 pixels = "0.13"
 winit = "0.28"
+toml = "0.8"
+font8x8 = "0.3.1"
+serde = { workspace = true }

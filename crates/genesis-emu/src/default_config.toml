@@ -1,0 +1,83 @@
+# Genesis emulator settings. Anything left out has the value shown here.
+# Command-line options win over this file; headless --trace runs ignore it.
+
+# Folder the ROM list opens in. Use single quotes, so that \ needs no escaping:
+# rom_dir = 'C:\Games\Genesis'
+# A relative path starts at this file's folder. Empty: the current directory.
+rom_dir = ''
+
+# Window size, in multiples of 320x224 (1 to 16).
+scale = 2
+
+# Console region: "auto" (from the ROM), "J", "U" or "E" (PAL, 50 Hz).
+region = "auto"
+
+# Sound volume in percent (0 to 100).
+volume = 100
+
+# Memory for rewinding, in megabytes (0 to 2048). 0 turns rewinding off.
+rewind_memory_mb = 64
+
+# Fastest fast-forward, in multiples of normal speed (2 to 16).
+fast_forward_limit = 4
+
+# Keys. "" means no key, and a key can do only one thing. Names:
+#   A to Z, 0 to 9 (main row), F1 to F12, Up, Down, Left, Right, Enter, Space,
+#   Tab, Backspace, Escape, Home, End, PageUp, PageDown, Insert, Delete,
+#   Minus, Equals, Comma, Period, Slash, Backslash, Semicolon, Apostrophe,
+#   Grave, LBracket, RBracket, LShift, RShift, LControl, RControl, LAlt, RAlt,
+#   Numpad0 to Numpad9, NumpadAdd, NumpadSubtract, NumpadMultiply,
+#   NumpadDivide, NumpadDecimal, NumpadEnter, Pause, Scroll, OEM102
+
+[keys.player1]
+up = "Up"
+down = "Down"
+left = "Left"
+right = "Right"
+a = "Z"
+b = "X"
+c = "C"
+start = "Enter"
+# 6-button controller
+x = "A"
+y = "S"
+z = "D"
+mode = "Q"
+
+[keys.player2]
+up = "Numpad8"
+down = "Numpad2"
+left = "Numpad4"
+right = "Numpad6"
+a = "Numpad7"
+b = "Numpad1"
+c = "Numpad3"
+start = "Numpad0"
+x = ""
+y = ""
+z = ""
+mode = ""
+
+[keys.system]
+quit = "Escape"
+browser = "F3"          # leave the game for the ROM list
+debug = "F1"
+screenshot = "F2"
+save_state = "F5"
+load_state = "F8"
+rewind = "Backspace"    # while held
+fast_forward = "Tab"    # while held
+slower = "Minus"
+faster = "Equals"
+pause = "P"
+advance_frame = "N"     # while paused
+slot_0 = "0"
+slot_1 = "1"
+slot_2 = "2"
+slot_3 = "3"
+slot_4 = "4"
+slot_5 = "5"
+slot_6 = "6"
+slot_7 = "7"
+slot_8 = "8"
+slot_9 = "9"
