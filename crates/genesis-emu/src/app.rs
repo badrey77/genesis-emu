@@ -59,8 +59,23 @@ pub(crate) struct App {
 
 /// Load a ROM file, with its battery-backed memory from the .srm file.
 pub(crate) fn load_rom(path: &Path, bytes: &[u8], audio: Box<dyn AudioOut>) -> Result<Emulator, String> {
+    check_rom(path, bytes)?;
     let sram_path = path.with_extension("srm").to_string_lossy().into_owned();
     Emulator::new(bytes, Some(sram_path), audio).map_err(|e| format!("ROM load error: {e}"))
+}
+
+/// Files for other consoles load without an error but show only a black screen.
+/// They give themselves away by a start address outside the file.
+fn check_rom(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let rom = Rom::load(bytes).map_err(|e| format!("ROM load error: {e}"))?;
+    let start = u32::from_be_bytes(rom.data[4..8].try_into().unwrap()) & 0xFF_FFFF;
+    if start & 1 == 0 && (start as usize) < rom.data.len() { return Ok(()); }
+    let extension = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    Err(match extension.as_deref() {
+        Some("gg") => "Not a Genesis game: .gg files are for the Game Gear",
+        Some("sms") => "Not a Genesis game: .sms files are for the Master System",
+        _ => "Not a Genesis game, or the file is damaged",
+    }.into())
 }
 
 pub(crate) fn read_rom(path: &Path) -> Result<Vec<u8>, String> {
@@ -104,7 +119,7 @@ impl App {
     /// Replace the running game, if any. After an error that game goes on,
     /// unless it had to be closed already.
     fn start(&mut self, path: &Path, bytes: Vec<u8>) -> Result<(), String> {
-        Rom::load(&bytes).map_err(|e| format!("ROM load error: {e}"))?;
+        check_rom(path, &bytes)?;
         // Closing first writes the battery-backed memory, which the new game
         // may read, and frees the audio device.
         self.close_game();
@@ -292,6 +307,20 @@ mod tests {
     use std::fs;
     use std::rc::Rc;
     use VirtualKeyCode as K;
+
+    #[test]
+    fn files_for_other_consoles_are_refused() {
+        let good = sram_rom();
+        assert!(check_rom(Path::new("a.md"), &good).is_ok());
+        for start in [0x2C77_2C3Cu32, 0x201, 0x400] {
+            let mut bad = good.clone();
+            bad[4..8].copy_from_slice(&start.to_be_bytes());
+            let error = |name| check_rom(Path::new(name), &bad).unwrap_err();
+            assert!(error("a.GG").contains("Game Gear"));
+            assert!(error("a.sms").contains("Master System"));
+            assert!(error("a.bin").contains("damaged"));
+        }
+    }
 
     /// A ROM with battery-backed memory that writes $5A to its first byte.
     fn sram_rom() -> Vec<u8> {
