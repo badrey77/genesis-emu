@@ -27,6 +27,12 @@ pub trait Bus {
         self.write_byte(addr + 1, val as u8)
     }
 
+    /// Write half of a TAS read-modify-write cycle. Buses that do not support
+    /// the locked cycle (the Genesis is one) override this to drop the write.
+    fn write_byte_tas(&mut self, addr: u32, val: u8) -> Result<()> {
+        self.write_byte(addr, val)
+    }
+
     fn read_long(&mut self, addr: u32) -> Result<u32> {
         let hi = self.read_word(addr)? as u32;
         let lo = self.read_word(addr + 2)? as u32;

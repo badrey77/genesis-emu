@@ -386,7 +386,7 @@ impl Bus for SystemBus {
                         if self.vdp.pending_dma { self.execute_dma(); }
                     }
                     // PSG write port.
-                    0x11 => self.apu.psg.write(val),
+                    0x11 | 0x13 | 0x15 | 0x17 => self.apu.psg.write(val),
                     _ => {}
                 }
                 Ok(())
@@ -396,6 +396,10 @@ impl Bus for SystemBus {
             }
         }
     }
+
+    /// The Genesis bus arbiter ignores the write half of TAS on memory;
+    /// some games depend on the byte staying unchanged.
+    fn write_byte_tas(&mut self, _addr: u32, _val: u8) -> Result<()> { Ok(()) }
 
     fn read_word(&mut self, addr: u32) -> Result<u16> {
         if addr & 1 != 0 {
@@ -439,6 +443,7 @@ impl Bus for SystemBus {
                         // DMA fill triggered by data write: execute immediately
                         // (handled inside write_data already)
                     }
+                    0x10 | 0x12 | 0x14 | 0x16 => self.apu.psg.write(val as u8),
                     0x04 | 0x06 => {
                         self.vdp.write_ctrl(val);
                         // Execute pending DMA transfer immediately

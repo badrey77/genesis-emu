@@ -326,3 +326,23 @@ fn assert_file(filename: &str) {
 #[test] fn andi_sr()   { assert_file("ANDItoSR.json.gz"); }
 #[test] fn eori_ccr()  { assert_file("EORItoCCR.json.gz"); }
 #[test] fn eori_sr()   { assert_file("EORItoSR.json.gz"); }
+
+#[test] fn tas() { assert_file("TAS.json.gz"); }
+#[test] fn reset() { assert_file("RESET.json.gz"); }
+#[test] fn chk() { assert_file("CHK.json.gz"); }
+#[test] fn abcd() { assert_file("ABCD.json.gz"); }
+#[test] fn sbcd() { assert_file("SBCD.json.gz"); }
+#[test] fn nbcd() { assert_file("NBCD.json.gz"); }
+#[test] fn movep_w() { assert_file("MOVEP.w.json.gz"); }
+#[test] fn movep_l() { assert_file("MOVEP.l.json.gz"); }
+#[test] fn addx_b() { assert_file("ADDX.b.json.gz"); }
+#[test] fn addx_w() { assert_file("ADDX.w.json.gz"); }
+#[test] fn addx_l() { assert_file("ADDX.l.json.gz"); }
+#[test] fn subx_b() { assert_file("SUBX.b.json.gz"); }
+#[test] fn subx_w() { assert_file("SUBX.w.json.gz"); }
+#[test] fn subx_l() { assert_file("SUBX.l.json.gz"); }
+#[test] fn negx_b() { assert_file("NEGX.b.json.gz"); }
+#[test] fn negx_w() { assert_file("NEGX.w.json.gz"); }
+#[test] fn negx_l() { assert_file("NEGX.l.json.gz"); }
+#[test] fn move_from_usp() { assert_file("MOVEfromUSP.json.gz"); }
+#[test] fn move_to_usp() { assert_file("MOVEtoUSP.json.gz"); }

@@ -10,7 +10,7 @@ use genesis_core::{bus::Bus, error::{GenesisError, Result}};
 use crate::{
     addressing::Size,
     instructions::{*, FaultType},
-    registers::{Registers, StatusRegister},
+    registers::Registers,
 };
 
 pub struct Cpu {
@@ -140,6 +140,23 @@ impl Cpu {
         let op   = bus.read_word(pc)?;
         self.regs.pc = pc.wrapping_add(2);
         self.current_ir = op;
+
+        // Exceptions that stack the address of the offending instruction itself.
+        let trap = if !self.regs.is_supervisor() && is_privileged(op) {
+            Some(8) // privilege violation
+        } else {
+            match op >> 12 {
+                0xA => Some(10),                // line-A emulator
+                0xF => Some(11),                // line-F emulator
+                _ if op == 0x4AFC => Some(4),   // ILLEGAL
+                _ => None,
+            }
+        };
+        if let Some(vector) = trap {
+            self.regs.pc = pc;
+            push_exception(&mut self.regs, bus, vector)?;
+            return Ok(34);
+        }
 
         let cycles = match op >> 12 {
             // ── 0x0xxx ── Bit ops / Immediate ALU ──────────────────────────
@@ -328,10 +345,7 @@ impl Cpu {
             0x4E73 => exec_rte(&mut self.regs, bus),
             0x4E77 => exec_rtr(&mut self.regs, bus),
             0x4E76 => exec_trapv(&mut self.regs, bus),
-            0x4AFC => { // ILLEGAL
-                push_exception(&mut self.regs, bus, 4)?;
-                Ok(34)
-            }
+            0x4E70 => Ok(132), // RESET: pulses the external reset line only
             _ if op & 0xFFF8 == 0x4E58 => exec_unlk(op, &mut self.regs, bus),
             _ if op & 0xFFF8 == 0x4E50 => exec_link(op, &mut self.regs, bus),
             _ if op & 0xFFF8 == 0x4880 => exec_ext(op, &mut self.regs),
@@ -344,6 +358,7 @@ impl Cpu {
             _ if op & 0xF1C0 == 0x4180 => exec_chk(op, &mut self.regs, bus),
             _ if op & 0xF1C0 == 0x41C0 => exec_lea(op, &mut self.regs, bus),
             _ if op & 0xFFC0 == 0x4800 => exec_nbcd(op, &mut self.regs, bus),
+            _ if op & 0xFFC0 == 0x4AC0 => exec_tas(op, &mut self.regs, bus),
             _ if op & 0xFF00 == 0x4A00 => {
                 let sz = decode_size(((op >> 6) & 3) as u8)?;
                 exec_tst(op, sz, &mut self.regs, bus)
@@ -393,7 +408,7 @@ fn decode_size(sz: u8) -> Result<Size> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system_bus::SystemBus;
+    use crate::{registers::StatusRegister, system_bus::SystemBus};
     use genesis_core::rom::Rom;
 
     /// Build a minimal ROM with the given instruction bytes at the reset PC
@@ -621,5 +636,26 @@ mod tests {
         let (mut cpu, mut bus) = make_cpu_with_code(&code);
         for _ in 0..2 { cpu.step(&mut bus).unwrap(); }
         assert_eq!(cpu.regs.d[0] & 0xFFFF, 0xFFFF);
+    }
+
+    #[test]
+    fn line_a_and_line_f_trap_with_instruction_address() {
+        for (op, vector) in [(0xA0u8, 10u32), (0xF0, 11)] {
+            let (mut cpu, mut bus) = make_cpu_with_code(&[op, 0x00]);
+            bus.rom.data[(vector * 4 + 2) as usize] = 0x03; // handler = $000300
+            cpu.step(&mut bus).unwrap();
+            assert_eq!(cpu.regs.pc, 0x300);
+            let sp = cpu.regs.read_an(7);
+            assert_eq!(bus.read_long(sp + 2).unwrap(), 0x200, "stacked PC");
+        }
+    }
+
+    #[test]
+    fn tas_on_genesis_ram_sets_flags_but_does_not_write() {
+        // TAS $FF0000
+        let (mut cpu, mut bus) = make_cpu_with_code(&[0x4A, 0xF9, 0x00, 0xFF, 0x00, 0x00]);
+        cpu.step(&mut bus).unwrap();
+        assert!(cpu.regs.sr.contains(StatusRegister::Z));
+        assert_eq!(bus.read_byte(0xFF0000).unwrap(), 0);
     }
 }

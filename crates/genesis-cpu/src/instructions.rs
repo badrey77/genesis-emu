@@ -734,26 +734,52 @@ pub fn exec_stop(regs: &mut Registers, bus: &mut impl Bus) -> Result<u32> {
 
 // ── BCD helpers ───────────────────────────────────────────────────────────────
 
-/// BCD add: a + b + carry_in. Returns (result_byte, carry_out).
-fn bcd_add(a: u8, b: u8, cin: bool) -> (u8, bool) {
-    let lo = (a & 0xF) + (b & 0xF) + cin as u8;
-    let lo_adj = if lo > 9 { lo + 6 } else { lo };
-    let hi = (a >> 4) + (b >> 4) + (lo_adj >> 4);
-    let hi_adj = if hi > 9 { hi + 6 } else { hi };
-    (((hi_adj & 0xF) << 4) | (lo_adj & 0xF), hi_adj > 0xF)
+/// Decimal add, `dst + src + x`, as the 68000's adder does it, including results
+/// for invalid BCD digits. Returns (result, carry, overflow).
+fn bcd_add(dst: u8, src: u8, x: bool) -> (u8, bool, bool) {
+    let (d, s) = (dst as u16, src as u16);
+    let sum = d + s + x as u16;
+    let binary_carry  = ((s & d) | (!sum & s) | (!sum & d)) & 0x88;
+    let decimal_carry = ((sum.wrapping_add(0x66) ^ sum) & 0x110) >> 1;
+    let carries = binary_carry | decimal_carry;
+    let result = sum.wrapping_add(carries - (carries >> 2));
+    let carry    = (binary_carry | (sum & !result)) & 0x80 != 0;
+    let overflow = (!sum & result) & 0x80 != 0;
+    (result as u8, carry, overflow)
 }
 
-/// BCD subtract: a − b − borrow_in. Returns (result_byte, borrow_out).
-fn bcd_sub(a: u8, b: u8, bin: bool) -> (u8, bool) {
-    let lo_a = a & 0xF;
-    let lo_b = (b & 0xF) + bin as u8;
-    let lo_borrow = lo_a < lo_b;
-    let lo_adj = if lo_borrow { lo_a.wrapping_add(10).wrapping_sub(lo_b) } else { lo_a - lo_b };
-    let hi_a = a >> 4;
-    let hi_b = (b >> 4) + lo_borrow as u8;
-    let hi_borrow = hi_a < hi_b;
-    let hi_adj = if hi_borrow { hi_a.wrapping_add(10).wrapping_sub(hi_b) } else { hi_a - hi_b };
-    (((hi_adj & 0xF) << 4) | (lo_adj & 0xF), hi_borrow)
+/// Decimal subtract, `dst - src - x`. Returns (result, borrow, overflow).
+fn bcd_sub(dst: u8, src: u8, x: bool) -> (u8, bool, bool) {
+    let diff = dst.wrapping_sub(src).wrapping_sub(x as u8);
+    let borrows = ((!dst & src) | (diff & !dst) | (diff & src)) & 0x88;
+    let result = diff.wrapping_sub(borrows - (borrows >> 2));
+    let borrow   = (borrows | (!diff & result)) & 0x80 != 0;
+    let overflow = (diff & !result) & 0x80 != 0;
+    (result, borrow, overflow)
+}
+
+/// CCR update shared by the BCD instructions. Z is only ever cleared.
+fn update_flags_bcd(sr: &mut StatusRegister, (result, carry, overflow): (u8, bool, bool)) {
+    sr.set(StatusRegister::C, carry);
+    sr.set(StatusRegister::X, carry);
+    sr.set(StatusRegister::V, overflow);
+    sr.set(StatusRegister::N, result & 0x80 != 0);
+    if result != 0 { sr.remove(StatusRegister::Z); }
+}
+
+/// Pre-decrement An and read the operand (-(An) form of ADDX/SUBX/ABCD/SBCD).
+/// Byte accesses through A7 move by 2 so the stack stays word-aligned.
+fn read_predec(an: usize, size: Size, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32> {
+    let dec = if size == Size::Byte && an == 7 { 2 } else { size.bytes() };
+    let start = regs.read_an(an);
+    if size == Size::Long && start & 1 != 0 {
+        // The low word is fetched first, so that is the access that faults.
+        regs.write_an(an, start.wrapping_sub(2));
+        return read_ea(ResolvedEa::Memory(start.wrapping_sub(2)), Size::Word, regs, bus);
+    }
+    let addr = start.wrapping_sub(dec);
+    regs.write_an(an, addr);
+    read_ea(ResolvedEa::Memory(addr), size, regs, bus)
 }
 
 // ── BCD instructions ──────────────────────────────────────────────────────────
@@ -763,26 +789,17 @@ pub fn exec_abcd(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     let rx = ((op >> 9) & 7) as usize;
     let ry = (op & 7) as usize;
     let mem = op & 8 != 0;
-    let (src, dst, cycles) = if mem {
-        regs.write_an(ry, regs.read_an(ry).wrapping_sub(1));
-        let ay = regs.read_an(ry);
-        regs.write_an(rx, regs.read_an(rx).wrapping_sub(1));
-        let ax = regs.read_an(rx);
-        (bus.read_byte(ay)?, bus.read_byte(ax)?, 18u32)
+    let (src, dst) = if mem {
+        let src = read_predec(ry, Size::Byte, regs, bus)?;
+        (src as u8, read_predec(rx, Size::Byte, regs, bus)? as u8)
     } else {
-        (regs.d[ry] as u8, regs.d[rx] as u8, 6u32)
+        (regs.d[ry] as u8, regs.d[rx] as u8)
     };
-    let (result, carry) = bcd_add(dst, src, regs.sr.contains(StatusRegister::X));
-    regs.sr.set(StatusRegister::C, carry);
-    regs.sr.set(StatusRegister::X, carry);
-    if result != 0 { regs.sr.remove(StatusRegister::Z); }
-    regs.sr.set(StatusRegister::N, result & 0x80 != 0);
-    if mem {
-        bus.write_byte(regs.read_an(rx), result)?;
-    } else {
-        regs.d[rx] = (regs.d[rx] & !0xFF) | result as u32;
-    }
-    Ok(cycles)
+    let res = bcd_add(dst, src, regs.sr.contains(StatusRegister::X));
+    update_flags_bcd(&mut regs.sr, res);
+    let dst_ea = if mem { ResolvedEa::Memory(regs.read_an(rx)) } else { ResolvedEa::DataReg(rx) };
+    write_ea(dst_ea, Size::Byte, res.0 as u32, regs, bus)?;
+    Ok(if mem { 18 } else { 6 })
 }
 
 /// SBCD — subtract decimal with extend: Dx − Dy − X (or -(Ax) − -(Ay) − X)
@@ -790,26 +807,17 @@ pub fn exec_sbcd(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     let rx = ((op >> 9) & 7) as usize;
     let ry = (op & 7) as usize;
     let mem = op & 8 != 0;
-    let (src, dst, cycles) = if mem {
-        regs.write_an(ry, regs.read_an(ry).wrapping_sub(1));
-        let ay = regs.read_an(ry);
-        regs.write_an(rx, regs.read_an(rx).wrapping_sub(1));
-        let ax = regs.read_an(rx);
-        (bus.read_byte(ay)?, bus.read_byte(ax)?, 18u32)
+    let (src, dst) = if mem {
+        let src = read_predec(ry, Size::Byte, regs, bus)?;
+        (src as u8, read_predec(rx, Size::Byte, regs, bus)? as u8)
     } else {
-        (regs.d[ry] as u8, regs.d[rx] as u8, 6u32)
+        (regs.d[ry] as u8, regs.d[rx] as u8)
     };
-    let (result, borrow) = bcd_sub(dst, src, regs.sr.contains(StatusRegister::X));
-    regs.sr.set(StatusRegister::C, borrow);
-    regs.sr.set(StatusRegister::X, borrow);
-    if result != 0 { regs.sr.remove(StatusRegister::Z); }
-    regs.sr.set(StatusRegister::N, result & 0x80 != 0);
-    if mem {
-        bus.write_byte(regs.read_an(rx), result)?;
-    } else {
-        regs.d[rx] = (regs.d[rx] & !0xFF) | result as u32;
-    }
-    Ok(cycles)
+    let res = bcd_sub(dst, src, regs.sr.contains(StatusRegister::X));
+    update_flags_bcd(&mut regs.sr, res);
+    let dst_ea = if mem { ResolvedEa::Memory(regs.read_an(rx)) } else { ResolvedEa::DataReg(rx) };
+    write_ea(dst_ea, Size::Byte, res.0 as u32, regs, bus)?;
+    Ok(if mem { 18 } else { 6 })
 }
 
 /// NBCD — negate decimal with extend: 0 − Dn − X
@@ -818,13 +826,38 @@ pub fn exec_nbcd(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     let reg  = (op & 7) as u8;
     let (ea, ea_cycles) = resolve_ea(mode, reg, Size::Byte, regs, bus)?;
     let dst = read_ea(ea, Size::Byte, regs, bus)? as u8;
-    let (result, borrow) = bcd_sub(0, dst, regs.sr.contains(StatusRegister::X));
-    regs.sr.set(StatusRegister::C, borrow);
-    regs.sr.set(StatusRegister::X, borrow);
-    if result != 0 { regs.sr.remove(StatusRegister::Z); }
-    regs.sr.set(StatusRegister::N, result & 0x80 != 0);
-    write_ea(ea, Size::Byte, result as u32, regs, bus)?;
+    let res = bcd_sub(0, dst, regs.sr.contains(StatusRegister::X));
+    update_flags_bcd(&mut regs.sr, res);
+    write_ea(ea, Size::Byte, res.0 as u32, regs, bus)?;
     Ok(6 + ea_cycles)
+}
+
+/// TAS — test a byte, then set its top bit
+pub fn exec_tas(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32> {
+    let mode = ((op >> 3) & 7) as u8;
+    let reg  = (op & 7) as u8;
+    let (ea, ea_cycles) = resolve_ea(mode, reg, Size::Byte, regs, bus)?;
+    let val = read_ea(ea, Size::Byte, regs, bus)? as u8;
+    regs.sr.set(StatusRegister::N, val & 0x80 != 0);
+    regs.sr.set(StatusRegister::Z, val == 0);
+    regs.sr.remove(StatusRegister::V | StatusRegister::C);
+    match ea {
+        ResolvedEa::Memory(addr) => {
+            bus.write_byte_tas(crate::addressing::mask24(addr), val | 0x80)?;
+            Ok(10 + ea_cycles)
+        }
+        _ => {
+            write_ea(ea, Size::Byte, (val | 0x80) as u32, regs, bus)?;
+            Ok(4)
+        }
+    }
+}
+
+/// Instructions that raise a privilege violation in user mode.
+pub fn is_privileged(op: u16) -> bool {
+    matches!(op, 0x4E70 | 0x4E72 | 0x4E73 | 0x007C | 0x027C | 0x0A7C)
+        || op & 0xFFF0 == 0x4E60 // MOVE USP
+        || op & 0xFFC0 == 0x46C0 // MOVE to SR
 }
 
 /// CHK — check register against bounds; takes CHK exception (vector 6) if out of range.
@@ -836,6 +869,8 @@ pub fn exec_chk(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u32
     let (ea, ea_cycles) = resolve_ea(mode, reg, Size::Word, regs, bus)?;
     let bound = read_ea(ea, Size::Word, regs, bus)? as u16 as i16;
     let val   = (regs.d[dn] & 0xFFFF) as i16;
+    // Z, V and C are officially undefined but always end up clear.
+    regs.sr.remove(StatusRegister::Z | StatusRegister::V | StatusRegister::C);
     if val < 0 || val > bound {
         regs.sr.set(StatusRegister::N, val < 0);
         push_exception(regs, bus, 6)?;
@@ -1400,20 +1435,15 @@ pub fn exec_addx(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus) 
     let x      = if regs.sr.contains(StatusRegister::X) { 1u32 } else { 0 };
 
     let (src, dst, cycles) = if mem_op {
-        let dec = size.bytes();
-        let src_addr = regs.read_an(rx).wrapping_sub(dec);
-        regs.write_an(rx, src_addr);
-        let dst_addr = regs.read_an(ry).wrapping_sub(dec);
-        regs.write_an(ry, dst_addr);
-        let s = read_ea(ResolvedEa::Memory(src_addr), size, regs, bus)?;
-        let d = read_ea(ResolvedEa::Memory(dst_addr), size, regs, bus)?;
+        let s = read_predec(rx, size, regs, bus)?;
+        let d = read_predec(ry, size, regs, bus)?;
         (s, d, 18u32)
     } else {
         (regs.d[rx] & size.mask(), regs.d[ry] & size.mask(), 4)
     };
 
     let result = src.wrapping_add(dst).wrapping_add(x);
-    let carry = result > size.mask() || (x > 0 && src.wrapping_add(dst) == size.mask());
+    let carry = src as u64 + dst as u64 + x as u64 > size.mask() as u64;
     let msb = match size { Size::Byte => 0x80, Size::Word => 0x8000, Size::Long => 0x8000_0000 };
     let overflow = (!(src ^ dst) & (src ^ result)) & msb != 0;
     regs.sr.set(StatusRegister::C, carry);
@@ -1440,13 +1470,8 @@ pub fn exec_subx(op: u16, size: Size, regs: &mut Registers, bus: &mut impl Bus) 
     let x      = if regs.sr.contains(StatusRegister::X) { 1u32 } else { 0 };
 
     let (src, dst, cycles) = if mem_op {
-        let dec = size.bytes();
-        let src_addr = regs.read_an(rx).wrapping_sub(dec);
-        regs.write_an(rx, src_addr);
-        let dst_addr = regs.read_an(ry).wrapping_sub(dec);
-        regs.write_an(ry, dst_addr);
-        let s = read_ea(ResolvedEa::Memory(src_addr), size, regs, bus)?;
-        let d = read_ea(ResolvedEa::Memory(dst_addr), size, regs, bus)?;
+        let s = read_predec(rx, size, regs, bus)?;
+        let d = read_predec(ry, size, regs, bus)?;
         (s, d, 18u32)
     } else {
         (regs.d[rx] & size.mask(), regs.d[ry] & size.mask(), 4)
@@ -1667,11 +1692,4 @@ pub fn push_exception_with_fault(
     let vec_addr = vector * 4;
     regs.pc = bus.read_long(vec_addr)?;
     Ok(())
-}
-
-/// Dummy bus for internal use where we can't mutably borrow the real one
-struct DummyBus;
-impl genesis_core::bus::Bus for DummyBus {
-    fn read_byte(&mut self, _: u32) -> genesis_core::error::Result<u8> { Ok(0) }
-    fn write_byte(&mut self, _: u32, _: u8) -> genesis_core::error::Result<()> { Ok(()) }
 }
