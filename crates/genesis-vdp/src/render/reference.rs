@@ -75,8 +75,8 @@ impl Vdp {
             s.width = s.width.min(left);
             left -= s.width;
         }
-        let carried = line > 0 && self.sprite_dot_overflow;
-        self.sprite_dot_overflow = left == 0;
+        let carried = line > 0 && self.sprite_dot_overflow[(self.frame % 2) as usize];
+        self.sprite_dot_overflow[(self.frame % 2) as usize] = left == 0;
         let mask = (0..found.len()).find(|&i| found[i].x == 0 && (carried || found[..i].iter().any(|s| s.x != 0)));
         if let Some(i) = mask { found.truncate(i); }
         found
@@ -191,6 +191,7 @@ fn renderer_matches_reference() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut seen_status = 0;
     let mut seen_modes = std::collections::HashSet::new();
+    let mut tall_scenes = 0;
     for scene in 0..150 {
         let mut vdp = random_scene(&mut rng);
         let height = vdp.regs.screen_height();
@@ -213,8 +214,30 @@ fn renderer_matches_reference() {
             let row = line as usize * vdp.screen_w as usize * 4..(line as usize + 1) * vdp.screen_w as usize * 4;
             assert!(vdp.framebuffer[row.clone()] == expected[row], "scene {scene} line {line} regs {regs:02X?}");
         }
+        if vdp.double_shift() == 0 { continue; }
+        tall_scenes += 1;
+
+        // The tall picture: both fields, but only the status of the real one.
+        let mut fields = [expected, vec![]];
+        vdp.frame ^= 1;
+        for line in 0..height { vdp.reference_render_scanline(line); }
+        fields[1] = std::mem::take(&mut vdp.framebuffer);
+        vdp.frame ^= 1;
+        if vdp.frame & 1 == 1 { fields.swap(0, 1); }
+        vdp.tall = true;
+        vdp.resize_framebuffer();
+        for line in 0..height {
+            vdp.status = 0;
+            vdp.render_scanline(line);
+            assert_eq!(vdp.status, lines[line as usize], "status, tall scene {scene} line {line}");
+        }
+        let bytes = vdp.screen_w as usize * 4;
+        for (y, row) in vdp.framebuffer.chunks(bytes).enumerate() {
+            assert!(*row == fields[y % 2][y / 2 * bytes..][..bytes], "tall scene {scene} row {y}");
+        }
     }
     assert_eq!(seen_status, STATUS_SOVR | STATUS_SCOL);
+    assert!(tall_scenes > 10, "{tall_scenes}");
     // Every scroll mode, display mode and plane size came up.
     for mode in 0..8 { assert!(seen_modes.iter().any(|m| m.0 == mode), "R11 {mode}"); }
     for mode in 0..16 { assert!(seen_modes.iter().any(|m| m.1 == mode), "R12 {mode}"); }

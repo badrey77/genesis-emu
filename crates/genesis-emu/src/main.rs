@@ -167,8 +167,8 @@ fn show(mut app: App, scale: u32) -> Result<(), String> {
         .build(&event_loop)
         .map_err(|e| format!("Cannot open a window: {e}"))?;
 
+    let sz = window.inner_size();
     let mut pixels = {
-        let sz = window.inner_size();
         let surface = SurfaceTexture::new(sz.width, sz.height, &window);
         Pixels::new(init_w, init_h, surface).map_err(|e| format!("Cannot draw: {e}"))?
     };
@@ -211,7 +211,7 @@ fn show(mut app: App, scale: u32) -> Result<(), String> {
             }
 
             Event::RedrawRequested(_) => {
-                let (w, h, picture) = app.picture();
+                let (w, h, picture) = app.picture((sz.width, sz.height));
 
                 // Resize pixels surface if the picture size changed
                 if pixels.texture().width() != w as u32 || pixels.texture().height() != h as u32 {

@@ -14,7 +14,7 @@ use crate::audio::with_volume;
 use crate::browser::{Browser, Outcome};
 use crate::frontend::Frontend;
 use crate::keys::{Action, Bindings};
-use crate::screen::Screen;
+use crate::screen::{fit_tall, Screen};
 
 /// Cartridges are at most a few megabytes. Files picked by hand may be
 /// anything, such as a .bin CD image.
@@ -260,13 +260,16 @@ impl App {
         }
     }
 
-    /// Width, height and RGBA pixels.
-    pub(crate) fn picture(&mut self) -> (usize, usize, &[u8]) {
+    /// Width, height and RGBA pixels to show in a window of the given size.
+    pub(crate) fn picture(&mut self, window: (u32, u32)) -> (usize, usize, &[u8]) {
         if let Some(Game { emu, .. }) = &self.game {
             let vdp = &emu.bus.vdp;
-            return (vdp.screen_width() as usize, vdp.screen_height() as usize, &vdp.framebuffer);
+            let (width, height) = (vdp.screen_width() as usize, vdp.picture_height() as usize);
+            if !vdp.has_half_height_pixels() { return (width, height, &vdp.framebuffer); }
+            self.screen = fit_tall(&vdp.framebuffer, width, height, window);
+        } else if let Some(browser) = &self.browser {
+            self.screen = browser.draw();
         }
-        if let Some(browser) = &self.browser { self.screen = browser.draw(); }
         (self.screen.width, self.screen.height, &self.screen.pixels)
     }
 }
@@ -335,7 +338,7 @@ mod tests {
         let mut app = App::with_folder(&dir.0, options(), Bindings::default(), silent());
         assert!(app.tick(Instant::now()));
         assert!(!app.tick(Instant::now()), "an unchanged list is not redrawn");
-        assert_eq!((app.deadline(), app.picture().0), (None, 320));
+        assert_eq!((app.deadline(), app.picture((640, 448)).0), (None, 320));
         "game".chars().for_each(|c| app.text(c));
 
         app.key(K::Return, true, Instant::now());

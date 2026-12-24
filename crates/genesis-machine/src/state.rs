@@ -84,7 +84,7 @@ impl Emulator {
     /// A paused frame is abandoned; the next run begins the restored frame.
     ///
     /// The framebuffer keeps its current pixels until the next frame is drawn,
-    /// or longer for lines the VDP does not draw (display off, interlace).
+    /// or longer for lines the VDP does not draw (display off).
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() < HEADER_LEN || &data[..8] != MAGIC {
             return Err("not a save state".into());

@@ -38,6 +38,32 @@ impl Screen {
     }
 }
 
+/// Fit a picture with pixels half as high as wide into a window that shows one
+/// texture pixel per whole number of its own. The result has the size at which
+/// a normal picture would be shown, so that switching modes does not resize it.
+pub(crate) fn fit_tall(pixels: &[u8], width: usize, height: usize, window: (u32, u32)) -> Screen {
+    let normal_height = height / 2;
+    let scale = (window.0 as usize / width).min(window.1 as usize / normal_height).max(1);
+    let mut out = Screen::new(width * scale, normal_height * scale);
+    let row_bytes = width * 4;
+    let row = |y: usize| &pixels[y * row_bytes..][..row_bytes];
+    for (y, out_row) in out.pixels.chunks_exact_mut(width * scale * 4).enumerate() {
+        // The row covers 2 units of `scale` each; with an odd scale some rows
+        // straddle two rows of the picture and get the average.
+        let (start, end) = (y * 2, y * 2 + 2);
+        let first = row(start / scale);
+        let last = row((end - 1) / scale);
+        for (x, out_pixels) in out_row.chunks_exact_mut(scale * 4).enumerate() {
+            let mut pixel = [0xFF; 4];
+            for c in 0..3 {
+                pixel[c] = ((first[x * 4 + c] as u16 + last[x * 4 + c] as u16) / 2) as u8;
+            }
+            for out in out_pixels.chunks_exact_mut(4) { out.copy_from_slice(&pixel); }
+        }
+    }
+    out
+}
+
 fn glyph(c: char) -> [u8; FONT_SIZE] {
     BASIC_FONTS.get(c)
         .or_else(|| LATIN_FONTS.get(c))
@@ -82,6 +108,27 @@ mod tests {
         assert_eq!(clip_middle("abcdefghij", 10), "abcdefghij");
         assert_eq!(clip_middle("abcdefghijk", 10), "abcde..ijk");
         assert_eq!(clip_start("\u{e9}\u{e9}\u{e9}\u{e9}", 3), "..\u{e9}");
+    }
+
+    #[test]
+    fn tall_pictures_keep_the_size_of_normal_ones() {
+        // 1x4 pixels, shown as large as a normal 1x2 picture.
+        let rows: Vec<u8> = [0u8, 100, 200, 40].iter().flat_map(|&v| [v, v, v, 0xFF]).collect();
+        let fit = |w, h| {
+            let s = fit_tall(&rows, 1, 4, (w, h));
+            assert_eq!(s.pixels.len(), s.width * s.height * 4);
+            let column: Vec<u8> = s.pixels.chunks(s.width * 4).map(|row| {
+                assert!(row.chunks(4).all(|p| p == [row[0], row[0], row[0], 0xFF]));
+                row[0]
+            }).collect();
+            (s.width, column)
+        };
+        assert_eq!(fit(2, 4), (2, vec![0, 100, 200, 40]));
+        assert_eq!(fit(9, 5), (2, vec![0, 100, 200, 40]), "borders");
+        assert_eq!(fit(3, 6), (3, vec![0, 50, 100, 200, 120, 40]));
+        assert_eq!(fit(4, 8), (4, vec![0, 0, 100, 100, 200, 200, 40, 40]));
+        assert_eq!(fit(1, 2), (1, vec![50, 120]));
+        assert_eq!(fit(1, 1), (1, vec![50, 120]), "never smaller");
     }
 
     #[test]

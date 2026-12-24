@@ -1,5 +1,6 @@
 //! The emulated machine: owns the CPU and bus and runs whole frames.
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use genesis_audio::AudioOut;
@@ -285,10 +286,19 @@ impl Emulator {
             self.bus.vdp.regs.display_enabled());
     }
 
+    /// Width, height and RGBA pixels of the picture for saving. Columns are
+    /// doubled if pixels are half as high as usual, to keep its proportions.
+    fn square_picture(&self) -> (u32, u32, Cow<'_, [u8]>) {
+        let vdp = &self.bus.vdp;
+        let (w, h) = (vdp.screen_width(), vdp.picture_height());
+        if !vdp.has_half_height_pixels() { return (w, h, Cow::Borrowed(&vdp.framebuffer)); }
+        let wide = vdp.framebuffer.chunks_exact(4).flat_map(|p| [p, p]).flatten().copied().collect();
+        (w * 2, h, Cow::Owned(wide))
+    }
+
     pub fn save_screenshot(&self, path: &str) {
-        let w = self.bus.vdp.screen_width() as usize;
-        let h = self.bus.vdp.screen_height() as usize;
-        let fb = &self.bus.vdp.framebuffer;
+        let (w, h, fb) = self.square_picture();
+        let (w, h) = (w as usize, h as usize);
         let out = format!("P6\n{w} {h}\n255\n");
         let mut bytes = out.into_bytes();
         for i in 0..w * h {
@@ -304,15 +314,12 @@ impl Emulator {
     }
 
     pub fn save_png(&self, path: &str) {
-        let w = self.bus.vdp.screen_width() as u32;
-        let h = self.bus.vdp.screen_height() as u32;
-        save_png_from_rgba_fb(path, &self.bus.vdp.framebuffer, w, h);
+        let (w, h, fb) = self.square_picture();
+        save_png_from_rgba_fb(path, &fb, w, h);
     }
 
     pub fn save_bmp(&self, path: &str) {
-        let w = self.bus.vdp.screen_width() as u32;
-        let h = self.bus.vdp.screen_height() as u32;
-        let fb = &self.bus.vdp.framebuffer;
+        let (w, h, fb) = self.square_picture();
 
         // BMP rows are padded to a multiple of 4 bytes, stored bottom-to-top, BGR.
         let row_bytes = (w * 3 + 3) & !3;

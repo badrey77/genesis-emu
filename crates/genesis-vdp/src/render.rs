@@ -64,18 +64,22 @@ pub struct Vdp {
     /// states do not need it.
     #[serde(skip)]
     line_cycles:     u32,
-    /// The previous line used up its sprite pixels. Never carried from one
-    /// frame to the next, so save states do not need it.
+    /// The previous line used up its sprite pixels, for even and odd frames.
+    /// Never carried from one frame to the next, so save states do not need it.
     #[serde(skip)]
-    sprite_dot_overflow: bool,
+    sprite_dot_overflow: [bool; 2],
     pub frame:       u64,
     pub v_int_pending: bool,
     pub h_int_pending: bool,
 
-    // Output framebuffer: SCREEN_W × SCREEN_H × RGBA
+    // Output framebuffer: screen_w × picture_height() × RGBA
     // Pixels are not in save states: the VDP never reads them back.
     #[serde(skip)]
     pub framebuffer: Vec<u8>,
+    /// The picture has two rows per line, for interlace mode 2. Decided at the
+    /// start of each frame.
+    #[serde(skip)]
+    tall: bool,
     screen_w: u32,
     screen_h: u32,
 
@@ -169,11 +173,12 @@ impl Vdp {
             scanline: 0,
             h_int_counter: 0,
             line_cycles: 0,
-            sprite_dot_overflow: false,
+            sprite_dot_overflow: [false; 2],
             frame: 0,
             v_int_pending: false,
             h_int_pending: false,
             framebuffer: vec![0u8; screen_w as usize * screen_h as usize * 4],
+            tall: false,
             screen_w,
             screen_h,
             status: STATUS_FIFO_EMPTY,
@@ -201,10 +206,29 @@ impl Vdp {
     /// Take over what save states leave out from the VDP being replaced.
     pub fn keep_host_state(&mut self, old: &mut Vdp) {
         self.framebuffer = std::mem::take(&mut old.framebuffer);
+        self.tall = old.tall;
         // Derived again so that a malformed state cannot ask for a huge buffer.
         self.screen_w = self.regs.screen_width();
         self.screen_h = self.regs.screen_height();
-        self.framebuffer.resize(self.screen_w as usize * self.screen_h as usize * 4, 0);
+        self.resize_framebuffer();
+    }
+
+    fn resize_framebuffer(&mut self) {
+        self.framebuffer.resize(self.screen_w as usize * self.picture_height() as usize * 4, 0);
+    }
+
+    /// Switch between one and two picture rows per line, keeping what is shown:
+    /// it stays visible while the display is off.
+    fn set_tall(&mut self, tall: bool) {
+        if tall == self.tall { return; }
+        self.tall = tall;
+        let row = self.screen_w as usize * 4;
+        self.framebuffer = if tall {
+            self.framebuffer.chunks_exact(row).flat_map(|r| [r, r]).flatten().copied().collect()
+        } else {
+            self.framebuffer.chunks_exact(row).step_by(2).flatten().copied().collect()
+        };
+        self.resize_framebuffer();
     }
 
     // ── Port interface ────────────────────────────────────────────────────────
@@ -278,10 +302,7 @@ impl Vdp {
                     // Update screen size on mode change
                     self.screen_w = self.regs.screen_width();
                     self.screen_h = self.regs.screen_height();
-                    let fb_size = self.screen_w as usize * self.screen_h as usize * 4;
-                    if self.framebuffer.len() != fb_size {
-                        self.framebuffer.resize(fb_size, 0);
-                    }
+                    self.resize_framebuffer();
                     // Reg 1 bit 6 = display enable
                 } else {
                     // First word of a 2-word address command
@@ -417,13 +438,14 @@ impl Vdp {
         let mut v_int = false;
         let mut h_int = false;
 
+        if self.scanline == 0 { self.set_tall(self.double_shift() == 1); }
+
         if self.scanline < active_h {
-            // Active display — render this line. Interlaced modes also draw
-            // every line in every frame; only the field shown changes.
+            // Active display — render this line.
             if self.regs.display_enabled() {
                 self.render_scanline(self.scanline);
             } else {
-                self.sprite_dot_overflow = false;
+                self.sprite_dot_overflow = [false; 2];
             }
 
             // H-interrupt
@@ -467,7 +489,35 @@ impl Vdp {
     // ── Scanline renderer ─────────────────────────────────────────────────────
 
     /// Render one active line into the framebuffer. Only called with the display on.
+    ///
+    /// In interlace mode 2 the console shows the even rows of the picture in one
+    /// frame and the odd rows in the next. Both are drawn in every frame here,
+    /// so that moving objects do not get frayed edges.
     fn render_scanline(&mut self, line: u32) {
+        if !self.tall { return self.render_row(line, line); }
+        let field = (self.frame & 1) as u32;
+        if self.double_shift() == 1 {
+            // The console does not draw these rows now, so they must not
+            // affect the status flags.
+            let status = self.status;
+            self.frame ^= 1;
+            self.render_row(line, line * 2 + (field ^ 1));
+            self.frame ^= 1;
+            self.status = status;
+            self.render_row(line, line * 2 + field);
+        } else {
+            // The mode was left in the middle of a frame.
+            self.render_row(line, line * 2);
+            let row = self.screen_w as usize * 4;
+            let start = line as usize * 2 * row;
+            if start + row * 2 <= self.framebuffer.len() {
+                self.framebuffer.copy_within(start..start + row, start + row);
+            }
+        }
+    }
+
+    /// Render `line` of the current field into a row of the framebuffer.
+    fn render_row(&mut self, line: u32, out_row: u32) {
         let w = self.screen_w as usize;
         let shi_active = self.regs.mode4().contains(Mode4::SHI);
 
@@ -500,7 +550,7 @@ impl Vdp {
             table[0] = apply_shi(bg_col, state);
         }
 
-        let start = (line as usize * w * 4).min(self.framebuffer.len());
+        let start = (out_row as usize * w * 4).min(self.framebuffer.len());
         let row = &mut self.framebuffer[start..];
         for (out, &pixel) in row.chunks_exact_mut(4).zip(&*layer) {
             out.copy_from_slice(&colours[(pixel & 0xFF) as usize]);
@@ -660,7 +710,7 @@ impl Vdp {
         let mut dots = 0;
         // A sprite at X=0 hides itself and the rest of the line, but only after
         // a sprite elsewhere, or if the line before ran out of pixels.
-        let mut can_mask = line != 0 && self.sprite_dot_overflow;
+        let mut can_mask = line != 0 && self.sprite_dot_overflow[(self.frame & 1) as usize];
         let mut masked = false;
 
         let mut idx = 0;
@@ -714,7 +764,7 @@ impl Vdp {
             idx = size & 0x7F;
             if idx == 0 || idx >= max_listed { break; }
         }
-        self.sprite_dot_overflow = dots >= max_dots;
+        self.sprite_dot_overflow[(self.frame & 1) as usize] = dots >= max_dots;
         if on_line == 0 { return; }
 
         for (pixel, &sprite) in layer.iter_mut().zip(&buffer) {
@@ -746,6 +796,10 @@ impl Vdp {
 
     pub fn screen_width(&self)  -> u32 { self.screen_w }
     pub fn screen_height(&self) -> u32 { self.screen_h }
+    /// Rows in the framebuffer: twice the screen height in interlace mode 2,
+    /// where pixels are half as high.
+    pub fn picture_height(&self) -> u32 { self.screen_h << self.tall as u32 }
+    pub fn has_half_height_pixels(&self) -> bool { self.tall }
     pub fn is_v_blank(&self)    -> bool { self.status & STATUS_V_BLANK != 0 }
     pub fn is_h_blank(&self)    -> bool { self.h_blank_status() != 0 }
 
@@ -1351,7 +1405,7 @@ mod tests {
         let mut vdp = sprite_scene();
         put_sprite(&mut vdp, 0, 0, 0, 2);
         put_sprite(&mut vdp, 1, 128, 0, 4);
-        vdp.sprite_dot_overflow = true;
+        vdp.sprite_dot_overflow[0] = true;
         vdp.render_scanline(1);
         assert_eq!(red_at(&vdp, 256), 0);
         vdp.render_scanline(1);
@@ -1402,7 +1456,7 @@ mod tests {
         put_sprite(&mut vdp, 11, 160, 0, 4);
         vdp.render_scanline(0);
         assert_eq!((red_at(&vdp, 31), red_at(&vdp, 32)), (red(4), 0));
-        assert!(vdp.sprite_dot_overflow);
+        assert!(vdp.sprite_dot_overflow[0]);
     }
 
     #[test]
@@ -1454,6 +1508,44 @@ mod tests {
                 assert_eq!(red_at(&vdp, at + 8), red(15 - row));
             }
         }
+        // Whole frames show both fields at once, in either frame.
+        vdp.scanline = 0;
+        for _ in 0..2 {
+            for _ in 0..262 { vdp.step_scanline(); }
+            assert_eq!((vdp.picture_height(), vdp.framebuffer.len()), (448, 256 * 448 * 4));
+            for row in 0..16 {
+                assert_eq!(red_at(&vdp, row * 256), red(row as u16));
+                assert_eq!(red_at(&vdp, row * 256 + 8), red(15 - row as u16));
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_interlace_mode_2_keeps_the_picture() {
+        let mut vdp = sprite_scene();
+        let frame = |vdp: &mut Vdp| for _ in 0..262 { vdp.step_scanline(); };
+        frame(&mut vdp);
+        let before = vdp.framebuffer.clone();
+        // With the display off nothing is drawn, only converted.
+        vdp.write_ctrl(0x8100);
+        vdp.write_ctrl(0x8C06);
+        assert_eq!(vdp.picture_height(), 224, "not before the next frame");
+        frame(&mut vdp);
+        assert_eq!(vdp.picture_height(), 448);
+        for (y, row) in vdp.framebuffer.chunks(256 * 4).enumerate() {
+            assert!(*row == before[y / 2 * 1024..][..1024]);
+        }
+        vdp.write_ctrl(0x8C00);
+        frame(&mut vdp);
+        assert!(vdp.framebuffer == before);
+        // Left halfway through a frame, the rest is drawn with doubled rows.
+        vdp.write_ctrl(0x8140);
+        vdp.write_ctrl(0x8C06);
+        for _ in 0..100 { vdp.step_scanline(); }
+        vdp.write_ctrl(0x8C00);
+        for _ in 100..262 { vdp.step_scanline(); }
+        assert!(vdp.framebuffer[200 * 1024..].chunks(2048).zip(before[100 * 1024..].chunks(1024))
+            .all(|(two, one)| two[..1024] == *one && two[1024..] == *one));
     }
 
     #[test]
