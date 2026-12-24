@@ -134,7 +134,7 @@ struct RunResult {
     log:     Vec<String>,
 }
 
-const MAX_SHOW: usize = 3;
+const MAX_SHOW: usize = 12;
 
 fn load_json_gz(path: &PathBuf) -> Vec<HarteTest> {
     let file   = std::fs::File::open(path)
@@ -146,11 +146,23 @@ fn load_json_gz(path: &PathBuf) -> Vec<HarteTest> {
         .unwrap_or_else(|e| panic!("JSON parse {:?}: {e}", path))
 }
 
+/// Fixtures that are wrong themselves.
+const BAD_FIXTURES: [&str; 3] = [
+    // A byte shift expected to replace all 32 bits of its register.
+    "e502 [ASL.b Q, D2] 1583",
+    "e502 [ASL.b Q, D2] 1761",
+    // The only division by zero. It stacks the address of the DIVU, but the
+    // manual says the next instruction, as for CHK and TRAP. The rest of it is
+    // covered by the unit test `divu_by_zero_traps`.
+    "80ef [DIVU (d16, A7), D0] 5745",
+];
+
 fn run_file(path: &PathBuf) -> RunResult {
     let tests = load_json_gz(path);
     let mut res = RunResult { passed: 0, failed: 0, errored: 0, log: Vec::new() };
 
     for t in &tests {
+        if BAD_FIXTURES.contains(&t.name.as_str()) { continue; }
         let (mut cpu, mut bus) = make_cpu_bus(&t.initial);
         match cpu.step(&mut bus) {
             Err(e) => {

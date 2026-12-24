@@ -101,9 +101,40 @@ pub fn exec_move(
     update_nz(&mut regs.sr, val, size);
 
     let (dst_ea, dc) = resolve_ea(dst_mode, dst_reg, size, regs, bus)?;
-    write_ea(dst_ea, size, val, regs, bus)?;
+    let written = match dst_ea {
+        // Predecrement stores the low word first.
+        ResolvedEa::Memory(addr) if dst_mode == 0b100 && size == Size::Long => {
+            write_ea(ResolvedEa::Memory(addr.wrapping_add(2)), Size::Word, val & 0xFFFF, regs, bus)
+                .and_then(|()| write_ea(dst_ea, Size::Word, val >> 16, regs, bus))
+        }
+        _ => write_ea(dst_ea, size, val, regs, bus),
+    };
+    if written.is_err() { move_write_fault(op, size, dst_ea, regs); }
+    written?;
 
     Ok(4 + sc + dc)
+}
+
+/// Leave the registers as the 68000 does when the write of a MOVE faults. The
+/// caller stacks PC - 2.
+#[cold]
+fn move_write_fault(op: u16, size: Size, dst_ea: ResolvedEa, regs: &mut Registers) {
+    let ResolvedEa::Memory(addr) = dst_ea else { return };
+    let dst_reg = ((op >> 9) & 7) as usize;
+    let src_is_memory = op & 0x3F >= 0x10 && op & 0x3F != 0x3C;
+    match (op >> 6) & 7 {
+        // The increment comes after the write.
+        0b011 => regs.write_an(dst_reg, addr),
+        // The next word was prefetched before the write, and only the first
+        // half of a long decrement has been done.
+        0b100 => {
+            regs.pc = regs.pc.wrapping_add(2);
+            if size == Size::Long { regs.write_an(dst_reg, addr.wrapping_add(2)); }
+        }
+        // (xxx).L: after a memory source its last word is fetched after the write.
+        0b111 if dst_reg == 1 && src_is_memory => regs.pc = regs.pc.wrapping_sub(2),
+        _ => {}
+    }
 }
 
 /// MOVEQ — move sign-extended 8-bit immediate to Dn
@@ -917,6 +948,7 @@ pub fn exec_divu(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u3
     let (ea, ec) = resolve_ea(ea_mode, ea_reg, Size::Word, regs, bus)?;
     let divisor = read_ea(ea, Size::Word, regs, bus)? & 0xFFFF;
     if divisor == 0 {
+        regs.sr.remove(StatusRegister::N | StatusRegister::Z | StatusRegister::V | StatusRegister::C);
         push_exception(regs, bus, 5)?; // divide-by-zero vector
         return Ok(38);
     }
@@ -1261,6 +1293,11 @@ pub fn exec_movem(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u
                 if is_predec { addr = addr.wrapping_sub(size.bytes()); }
                 match size {
                     Size::Word => bus.write_word(addr, val as u16)?,
+                    // Predecrement stores the low word first.
+                    Size::Long if is_predec => {
+                        bus.write_word(addr.wrapping_add(2), val as u16)?;
+                        bus.write_word(addr, (val >> 16) as u16)?;
+                    }
                     Size::Long => bus.write_long(addr, val)?,
                     _ => {}
                 }
@@ -1271,6 +1308,10 @@ pub fn exec_movem(op: u16, regs: &mut Registers, bus: &mut impl Bus) -> Result<u
         if is_predec { regs.write_an(ea_reg as usize, addr); }
     } else {
         // Memory → Register
+        // The first read faults on an odd address, after one increment.
+        if ea_mode == 0b011 && addr & 1 != 0 && mask != 0 {
+            regs.write_an(ea_reg as usize, addr.wrapping_add(2));
+        }
         for i in 0..16u32 {
             if mask & (1 << i) != 0 {
                 let val = match size {
@@ -1653,6 +1694,7 @@ pub fn push_exception_with_fault(
     let sr = regs.sr.bits();
     // Switch to supervisor mode BEFORE touching A7 so we always use SSP
     regs.sr.insert(StatusRegister::S);
+    regs.sr.remove(StatusRegister::T);
 
     let sp = if vector == 2 || vector == 3 {
         // Address/bus error: 14-byte frame (M68000 specific format)
@@ -1665,10 +1707,12 @@ pub fn push_exception_with_fault(
         //   SP+A:  PC [31:16]
         //   SP+C:  PC [15:0]
         let special = match fault {
-            FaultType::InstructionFetch => (ir & 0xFFF0) | 0x1E,
-            FaultType::DataRead         => (ir & 0xFFE0) | 0x15,
-            FaultType::DataWrite        => (ir & 0xFFE0) | 0x05,
+            FaultType::InstructionFetch => (ir & 0xFFE0) | 0x1A,
+            FaultType::DataRead         => (ir & 0xFFE0) | 0x11,
+            FaultType::DataWrite        => (ir & 0xFFE0) | 0x01,
         };
+        // Function code bit 2: supervisor space.
+        let special = special | if sr & StatusRegister::S.bits() != 0 { 4 } else { 0 };
         let sp = regs.read_an(7).wrapping_sub(14);
         regs.write_an(7, sp);
         let _ = bus.write_word(sp,                    special);

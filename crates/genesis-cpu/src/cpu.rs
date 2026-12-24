@@ -660,4 +660,48 @@ mod tests {
         assert!(cpu.regs.sr.contains(StatusRegister::Z));
         assert_eq!(bus.read_byte(0xFF0000).unwrap(), 0);
     }
+
+    /// A CPU whose code is in RAM and whose stack is at 0xFF8000.
+    fn cpu_in_ram(code: &[u16]) -> (Cpu, SystemBus) {
+        let (mut cpu, mut bus) = make_cpu_with_code(&[0x4E, 0x71]);
+        for (i, &word) in code.iter().enumerate() {
+            bus.write_word(0xFF0000 + i as u32 * 2, word).unwrap();
+        }
+        cpu.regs.pc = 0xFF0000;
+        cpu.regs.write_an(7, 0xFF8000);
+        (cpu, bus)
+    }
+
+    #[test]
+    fn divu_by_zero_traps() {
+        let (mut cpu, mut bus) = cpu_in_ram(&[0x80FC, 0x0000]); // DIVU #0,D0
+        cpu.regs.d[0] = 0x8000_1234;
+        cpu.regs.sr = StatusRegister::from_bits_truncate(0x271F);
+        cpu.step(&mut bus).unwrap();
+        assert_eq!(cpu.regs.d[0], 0x8000_1234);
+        assert_eq!(cpu.regs.read_an(7), 0xFF7FFA);
+        assert_eq!(bus.read_word(0xFF7FFA).unwrap(), 0x2710, "only X is kept");
+        assert_eq!(bus.read_long(0xFF7FFC).unwrap(), 0xFF0004, "returns after the DIVU");
+    }
+
+    #[test]
+    fn exceptions_end_tracing_and_restore_it() {
+        let (mut cpu, mut bus) = cpu_in_ram(&[0x4E40]); // TRAP #0
+        cpu.regs.sr = StatusRegister::from_bits_truncate(0xA700);
+        cpu.step(&mut bus).unwrap();
+        assert_eq!(cpu.regs.sr.bits(), 0x2700);
+        assert_eq!(bus.read_word(0xFF7FFA).unwrap(), 0xA700);
+    }
+
+    #[test]
+    fn faulting_move_leaves_its_address_register() {
+        // MOVE.L D0,(A0)+ and MOVE.L D0,-(A0) at an odd address.
+        for (op, a0) in [(0x20C0, 0xFF1001), (0x2100, 0xFF0FFF)] {
+            let (mut cpu, mut bus) = cpu_in_ram(&[op]);
+            cpu.regs.write_an(0, 0xFF1001);
+            cpu.step(&mut bus).unwrap();
+            assert_eq!(cpu.regs.read_an(0), a0);
+            assert_eq!(bus.read_long(0xFF7FF4).unwrap(), a0, "stacked fault address");
+        }
+    }
 }
