@@ -19,12 +19,28 @@
 //!   Escape          → Quit
 //!   F1              → Toggle debug overlay (register dump every VBlank)
 //!   F2              → Save screenshot (screenshot.ppm)
+//!
+//! Save states (files next to the ROM, <rom>.st0 to <rom>.st9):
+//!   0-9 (main row)  → Select slot
+//!   F5 / F8         → Save / load the selected slot
+//!
+//! Speed (sound plays only at 100%):
+//!   Backspace       → Rewind while held
+//!   Tab             → Fast-forward while held (up to 4x)
+//!   - / =           → Slower / faster (25%, 50%, 100%, 200%)
+//!   P               → Pause
+//!   N               → Advance one frame while paused (repeats while held)
 
 mod diag;
 mod emulator;
+mod frontend;
 mod output;
+mod rewind;
+mod slots;
+mod speed;
 mod state;
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use genesis_audio::AudioOut;
@@ -36,12 +52,20 @@ use winit::{
     window::WindowBuilder,
 };
 
-use emulator::Emulator;
+use emulator::{Emulator, JoyInput};
+use frontend::Frontend;
 use output::save_wav;
 
 fn set_bit(byte: &mut u8, bit: u8, pressed: bool) {
     if pressed { *byte &= !(1 << bit); }
     else       { *byte |=   1 << bit;  }
+}
+
+/// The digit on a main-row number key.
+fn digit(key: VirtualKeyCode) -> Option<u8> {
+    use VirtualKeyCode::*;
+    [Key0, Key1, Key2, Key3, Key4, Key5, Key6, Key7, Key8, Key9]
+        .iter().position(|&k| k == key).map(|i| i as u8)
 }
 
 // ── Main ───────────────────────────────────────────────────────────────────────
@@ -191,14 +215,30 @@ fn main() {
         Pixels::new(init_w, init_h, surface).unwrap()
     };
 
-    let mut last_frame = Instant::now();
+    let mut frontend = Frontend::new(rom_path.into());
+    let mut title = String::new();
+    // Keys that are down, to tell a new press from keyboard auto-repeat.
+    let mut held: HashSet<VirtualKeyCode> = HashSet::new();
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Poll;
-
         match event {
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
+
+                // Key releases are not delivered to a window without focus.
+                WindowEvent::Focused(false) => {
+                    held.clear();
+                    emu.p1 = JoyInput::new();
+                    emu.p2 = JoyInput::new();
+                    frontend.speed.fast_forward = false;
+                    frontend.speed.rewinding = false;
+                }
+
+                // Synthetic presses report keys already down when the window gains
+                // focus, such as the Tab of Alt+Tab.
+                WindowEvent::KeyboardInput { is_synthetic: true, input: KeyboardInput {
+                    state: ElementState::Pressed, ..
+                }, .. } => {}
 
                 WindowEvent::KeyboardInput { input: KeyboardInput {
                     virtual_keycode: Some(key),
@@ -206,6 +246,8 @@ fn main() {
                     ..
                 }, .. } => {
                     let pressed = state == ElementState::Pressed;
+                    let first_press = if pressed { held.insert(key) } else { held.remove(&key); false };
+                    let now = Instant::now();
                     match key {
                         // Player 1 — D-pad (arrow keys)
                         VirtualKeyCode::Up    => set_bit(&mut emu.p1.buttons, 0, pressed),
@@ -234,46 +276,58 @@ fn main() {
                         VirtualKeyCode::Numpad0 => set_bit(&mut emu.p2.buttons, 7, pressed), // Start
                         // System
                         VirtualKeyCode::Escape => *control_flow = ControlFlow::Exit,
+                        VirtualKeyCode::Back => frontend.speed.rewinding = pressed,
+                        VirtualKeyCode::Tab => frontend.speed.fast_forward = pressed,
+                        VirtualKeyCode::N if pressed => frontend.advance_frame(),
+                        _ if !first_press => {}
                         VirtualKeyCode::F1 => emu.debug = !emu.debug,
                         VirtualKeyCode::F2 => emu.save_screenshot("screenshot.ppm"),
-                        _ => {}
+                        VirtualKeyCode::F5 => frontend.save_slot(&emu, now),
+                        VirtualKeyCode::F8 => if frontend.load_slot(&mut emu, now) {
+                            window.request_redraw();
+                        },
+                        VirtualKeyCode::Minus => frontend.speed.slower(),
+                        VirtualKeyCode::Equals => frontend.speed.faster(),
+                        VirtualKeyCode::P => frontend.speed.toggle_pause(),
+                        _ => if let Some(slot) = digit(key) { frontend.select_slot(slot, now) },
                     }
                 }
                 _ => {}
             },
 
             Event::MainEventsCleared => {
-                let now = Instant::now();
-                if now.duration_since(last_frame) >= emu.frame_duration() {
-                    last_frame = now;
-
-                    // Run one frame
-                    emu.run_frame();
-
-                    emu.maybe_dump_diagnostics();
-
-                    // Copy VDP framebuffer → pixels buffer
-                    let vdp_w = emu.bus.vdp.screen_width() as usize;
-                    let vdp_h = emu.bus.vdp.screen_height() as usize;
-                    let vdp_fb = &emu.bus.vdp.framebuffer;
-
-                    // Resize pixels surface if VDP dimensions changed
-                    if pixels.texture().width()  != vdp_w as u32
-                    || pixels.texture().height() != vdp_h as u32 {
-                        let _ = pixels.resize_buffer(vdp_w as u32, vdp_h as u32);
-                    }
-
-                    let frame = pixels.frame_mut();
-                    let copy_len = (vdp_w * vdp_h * 4).min(vdp_fb.len()).min(frame.len());
-                    frame[..copy_len].copy_from_slice(&vdp_fb[..copy_len]);
-
-                    // Render to window
-                    if let Err(e) = pixels.render() {
-                        eprintln!("Render error: {e}");
-                        *control_flow = ControlFlow::Exit;
-                    }
-
+                if frontend.tick(&mut emu, Instant::now()) {
                     window.request_redraw();
+                }
+                let new_title = frontend.title();
+                if new_title != title {
+                    window.set_title(&new_title);
+                    title = new_title;
+                }
+                if let Some(deadline) = frontend.deadline() {
+                    *control_flow = ControlFlow::WaitUntil(deadline);
+                }
+            }
+
+            Event::RedrawRequested(_) => {
+                // Copy VDP framebuffer → pixels buffer
+                let vdp_w = emu.bus.vdp.screen_width() as usize;
+                let vdp_h = emu.bus.vdp.screen_height() as usize;
+                let vdp_fb = &emu.bus.vdp.framebuffer;
+
+                // Resize pixels surface if VDP dimensions changed
+                if pixels.texture().width()  != vdp_w as u32
+                || pixels.texture().height() != vdp_h as u32 {
+                    let _ = pixels.resize_buffer(vdp_w as u32, vdp_h as u32);
+                }
+
+                let frame = pixels.frame_mut();
+                let copy_len = (vdp_w * vdp_h * 4).min(vdp_fb.len()).min(frame.len());
+                frame[..copy_len].copy_from_slice(&vdp_fb[..copy_len]);
+
+                if let Err(e) = pixels.render() {
+                    eprintln!("Render error: {e}");
+                    *control_flow = ControlFlow::Exit;
                 }
             }
 
